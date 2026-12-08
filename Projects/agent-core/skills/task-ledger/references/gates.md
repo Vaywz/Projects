@@ -6,7 +6,9 @@ plans the task; the Executor runs the process; the user gives the go through the
 checks the process was followed.
 
 Names: the skills below are invoked as `agent-core:[name]`; the agents are
-`agent-core:executor`, `agent-core:observer` and `agent-core:judge`. `T` is the
+`agent-core:executor` (the Builder), `agent-core:observer` and `agent-core:judge`. Every agent call is
+preceded by `T invoke ID --role ...` and followed by `T finish inv-N ...` (task-ledger, "Commands");
+the execution mode changes how many calls there are, never which gate applies. `T` is the
 ledger command the Concierge writes into every brief:
 `python3 -I -B "[plugin root]/skills/task-ledger/scripts/tasks.py" --ledger "[ledger path]"`.
 `[session]` is the folder holding the ledger, in the user's AgentCore runtime directory (Runtime state).
@@ -73,8 +75,8 @@ One round is one attempt (`T set ID dispatched`).
    `T approve ID --go '[their reply, word for word]' --sha [the 12 characters shown]`. The original
    request is never the go, whatever the verdict: the ledger refuses an approve without
    `show-review`, with another hash prefix, after the payload or review changed, or with words that
-   repeat the session's goal. A change request: `T set ID pending` (a new round, a new review, a new
-   go). A no: `T set ID cancelled`.
+   repeat the session's goal. A change request: `T set ID pending --user '[their words]'` (a new
+   round, a new review, a new go). A no: `T set ID cancelled`.
 5. **Send or install.** Executor in EXECUTE with the approval attached (`T show ID`):
    `T verify-go ID` must print `GO VERIFIED`; then it sends exactly the payload (push the approved
    commit sha, not the branch tip; use the body files from the payload folder; the listed recipients
@@ -83,18 +85,24 @@ One round is one attempt (`T set ID dispatched`).
    tool the Executor does not have (a mail, chat or publishing connector), it stops and reports; the
    Concierge tells the user, who decides how it goes out.
 6. **Evidence and Judge.** The Concierge runs the registered checks (`T checks ID`), writes the
-   evidence (`T evidence ID`) and sends the Judge; then `T set ID done` (the ledger checks the go
-   again) or `failed`.
+   review package (`T evidence ID`), sends the Judge, records its verdict (`T record-judge ID`); then
+   `T set ID done` (the ledger checks the go and the verdict again) or `failed`.
 
 If anything changes after the go (a new commit, an edited text, another recipient), nothing is sent:
-`T set ID pending`, and the round starts again.
+`T set ID pending --user '[the user's words about the change]'`, or `failed` and a retry, and the round
+starts again.
 
 ## Setup
 
 Executor in EXECUTE works through `managing-skills`, all six steps, and `deciding-on-hooks` for any
 hook. The plugin's operating rules let these changes be made without the user's approval, so there is
-no go; where one of those skills puts a decision to the user, the Executor returns it under ISSUES and
-the Concierge asks. A setup task never commits or pushes; that is a separate outbound task.
+no go; where one of those skills puts a decision to the user, the Executor returns it under UNRESOLVED
+and the Concierge asks. A setup task never commits or pushes; that is a separate outbound task.
+
+Inside the pipeline the Executor never starts `claude` or another agent session, so `managing-skills`
+step 6 (fresh-session trigger tests) is not run there: the Executor lists the exact test commands under
+UNRESOLVED, the Concierge gives them to the user as manual tests, and the Judge treats them as NOT
+CHECKED (not critical unless the criteria require the tests to have passed).
 
 Claude Code asks the user before any write under `.claude/`, even in `acceptEdits` mode. In an
 interactive session that is one more decision for the user; in a run nobody watches (`claude -p`) the
@@ -103,13 +111,15 @@ never works around the refusal through the shell.
 
 ## Risky
 
-Executor in PLAN-ONLY, then the Observer (SAFETY). The Concierge records the Observer's whole report,
+Executor in PLAN-ONLY (role `planner`), then the Observer (SAFETY, role `observer`). The Concierge records the Observer's whole report,
 word for word, with `T record-observer ID --mode safety` (the report on stdin, in a quoted heredoc);
 the ledger writes it to `[session]/observer/[ID]-a[attempt]-safety-[n].md` with its verdict line and
 sha256. On `OBSERVER: CLEAR` the Executor runs the approved plan in EXECUTE (in PREPARE first if the
 task is also gated). On `OBSERVER: BLOCK` the task fails. The ledger refuses `done` on a risky task
 unless the latest SAFETY record of the current attempt is CLEAR and its report file is unchanged. A
-LOOP review after repeated failures is recorded the same way with `--mode loop`.
+LOOP review after repeated failures is recorded the same way with `--mode loop`; it ends with FORBID and
+TRY, or with `OBSERVER: STOP`, after which the ledger refuses further retries of the task. In strict mode
+every task that changes anything is risky.
 
 ## Inside a subagent
 
@@ -120,13 +130,21 @@ Concierge brings it to the user.
 
 ## What the Judge checks
 
-The Judge has Read, Glob and Grep only. It reads files itself (the changed files, the ledger,
-`session.json`, the snapshot, the recorded Observer reports, the payload and review, records) and
-takes command results from the
-evidence the ledger script wrote: the Concierge runs the checks it registered for the task, then
-`T evidence ID`, and hands the Judge that file with the output of `T show ID` and, for a gated task,
-`T verify-go ID`. What neither shows is not checked, and blocks APPROVED only when it is critical to an
-acceptance criterion or to the gate.
+The Judge has Read, Glob and Grep only, and works in a clean room. Its fresh brief holds only the path
+and sha256 of the review package `T evidence ID` wrote, the path of this file and the session folder.
+The package holds the user's request verbatim, the task's instructions, the acceptance criteria
+`C1..Cn` and their hash, the go verification, this attempt's Observer verdicts, the files the ledger saw
+change since dispatch, git facts and each registered check's output (secrets redacted) with its exit
+code. It leaves out the Builder's own account of the work and any earlier verdict, and the Judge does
+not read the ledger, earlier verdicts or earlier evidence. It reads the changed files, the cleared plan,
+the payload and review and the records itself. What neither shows is NOT CHECKED, or BLOCKED when it is
+critical to an acceptance criterion or to the gate. The Judge never runs a check; it may name one on a
+`REQUEST:` line, which the Concierge registers and runs if it is read-only, then writes new evidence for
+a new Judge, within the verification budget.
+
+The verdict ends with `BINDING: task=... attempt=... criteria=... evidence=...` and
+`VERDICT: APPROVED|REJECTED`, with one `C` line per criterion; `T record-judge ID` refuses a verdict bound
+to anything but the current attempt, criteria and evidence, and `done` needs that recorded APPROVED.
 
 The Concierge writes every check command itself, from the task's acceptance criteria and gate, using
 only these read-only forms: `git status --porcelain`, `git log --oneline -N`, `git diff --stat`,
@@ -149,8 +167,8 @@ stay within the plan it cleared and keep its conditions.
 | Gate | Evidence |
 |---|---|
 | outbound | `verify-go` GO VERIFIED; the approval's `go` is the user's reply, not the goal in `session.json`, and `shown` precedes it; what went out equals the payload: registered checks show the remote branch head is the sha in `push.txt` (`git ls-remote`) and the PR body is the payload's file (`gh pr view`); for an e-mail or message, the Executor's confirmation names it, and that the sent copy could not be read back is a note |
-| inbound | `verify-go` GO VERIFIED; a `vetted` record whose sanitized hash equals the approved payload sha256 (`T show ID`); a registered `quarantine.py hash` check of the installed copy shows that hash |
-| setup | a record for every new skill, agent or command; the registered `inventory.py` check shows no entry without a record; no personal paths, names or machine details under `.claude/` (the Judge greps); any hook has its hook record; the `managing-skills` step 6 results are reported |
+| inbound | `verify-go` GO VERIFIED; a `vetted` record whose sanitized hash equals the approved payload sha256 (the package's Go section); a registered `quarantine.py hash` check of the installed copy shows that hash |
+| setup | a record for every new skill, agent or command; the registered `inventory.py` check shows no entry without a record; no personal paths, names or machine details under `.claude/` (the Judge greps); any hook has its hook record; the `managing-skills` step 6 trigger tests are listed as manual tests (they are not run inside the pipeline) |
 
 ## Runtime state
 
@@ -162,11 +180,13 @@ no project needs a `.gitignore` or `.git/info/exclude` entry for it. The directo
 ```
 projects/[project key]/project.json                  canonical project path
 projects/[project key]/local_env.md                  this user's personal and machine notes
+projects/[project key]/learning/candidates.jsonl     learning candidates for this project (managing-skills)
 projects/[project key]/worktrees/[worktree key]/worktree.json
 projects/[project key]/worktrees/[worktree key]/sessions/[session id]/
     session.json      the user's original request (verbatim), project, worktree, plugin version
     tasks.jsonl       the ledger
-    snapshots/  evidence/  observer/  payloads/[ID]/  reviews/[ID].md
+    budget.json       mode, limits, mode history, closing record
+    snapshots/  evidence/  observer/  judge/  payloads/[ID]/  reviews/[ID].md
     outbound/   (evidence.py git: evidence/push.diff; pr/[branch].md)
     quarantine/[date]-[slug]/   (quarantine.py fetch: original/, sanitized/, provenance.json, scan.md)
 ```

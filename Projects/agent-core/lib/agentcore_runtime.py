@@ -21,6 +21,8 @@ place, set AGENTCORE_RUNTIME_DIR to it.
 Layout:
   <root>/projects/<project-key>/project.json             the canonical project path
   <root>/projects/<project-key>/local_env.md             this user's personal and machine notes (optional)
+  <root>/projects/<project-key>/learning/candidates.jsonl  learning candidates for this project (append-only)
+  <root>/config.json                                      optional: the user's budget defaults per mode
   <root>/projects/<project-key>/worktrees/<worktree-key>/worktree.json
   <root>/projects/<project-key>/worktrees/<worktree-key>/sessions/<session-id>/session.json ...
 
@@ -32,6 +34,17 @@ a sha256 prefix of the canonical path. Session ids are <date>-<time>-<8 random h
                                                                 legacy_runtime_roots
   python3 -I -B <plugin>/lib/agentcore_runtime.py new-session --kind outbound|inbound
                                                                 makes a session folder; prints its path
+  python3 -I -B <plugin>/lib/agentcore_runtime.py learn add --kind KIND --text TEXT [--source S]
+                                                                records a learning candidate for this project
+  python3 -I -B <plugin>/lib/agentcore_runtime.py learn list [--all]
+                                                                open candidates, grouped, with how often each was seen
+  python3 -I -B <plugin>/lib/agentcore_runtime.py learn mark ID --status adopted|rejected|deferred [--note N]
+                                                                closes a candidate after managing-skills decided on it
+
+Learning candidates are what a session noticed that might improve this project's own skills, rules or CLAUDE.md
+(a repeated workflow, a recurring bug, a repeated correction, a missing or outdated instruction, an overlap, a
+verified solution). They stay in the runtime directory, per project: never in the repository, never shared with
+another project and never sent to the plugin's maintainers. managing-skills reviews them in batches.
 Run from the project (any folder inside it). Standard library only.
 """
 import datetime as dt
@@ -292,6 +305,20 @@ def write_json_once(path, data):
             pass
 
 
+def ensure_project_dir(folder, cwd=None):
+    """Create a folder inside this project's runtime folder (shared by its worktrees): for per-project records."""
+    folder = Path(folder).resolve()
+    info = identity(cwd)
+    pdir = info["project_dir"]
+    if ".claude" in folder.parts or folder == PLUGIN_ROOT or PLUGIN_ROOT in folder.parents \
+            or (folder != pdir and pdir not in folder.parents):
+        raise PlaceError("REFUSED: %s is not inside this project's AgentCore runtime folder %s"
+                         % (folder.as_posix(), pdir.as_posix()))
+    ensure_dir(info["worktree_dir"], cwd)  # identity records first
+    _mkdir_private(folder)
+    return folder
+
+
 def ensure_dir(folder, cwd=None):
     """Create a folder inside this worktree's runtime folder, writing the identity records on first use."""
     folder = check_state_place(folder, cwd)
@@ -358,6 +385,85 @@ def session_or_new(ref, kind, cwd=None):
     return session_folder(ref, cwd) if ref else new_session(kind, cwd=cwd)
 
 
+# ---------- learning candidates ----------
+
+LEARN_KINDS = ("workflow", "bug", "correction", "missing-instruction", "outdated-skill", "overlap", "solution")
+LEARN_STATUS = ("adopted", "rejected", "deferred")
+_SECRETISH = re.compile(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}"
+                        r"|\b(?:sk|rk)-[A-Za-z0-9_-]{20,}|(?:password|secret|token|api_?key)\s*[:=]\s*\S{4,})")
+
+
+def learning_file(cwd=None):
+    return identity(cwd)["project_dir"] / "learning" / "candidates.jsonl"
+
+
+def _learn_id(kind, text):
+    norm = " ".join(re.sub(r"\d+", "0", text.lower()).split())
+    return hashlib.sha256((kind + "|" + norm).encode("utf-8")).hexdigest()[:12]
+
+
+def _append(path, record):
+    ensure_project_dir(path.parent)
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def learn_add(kind, text, source=None, cwd=None):
+    if kind not in LEARN_KINDS:
+        raise ValueError("kind must be one of %s" % ", ".join(LEARN_KINDS))
+    text = " ".join((text or "").split())
+    if not text:
+        raise ValueError("give --text: one or two sentences, in general terms")
+    if len(text) > 500:
+        raise ValueError("keep a candidate under 500 characters; it is a pointer, not a document")
+    if _SECRETISH.search(text) or _SECRETISH.search(source or ""):
+        raise ValueError("REFUSED: the candidate looks like it holds a secret; describe where it is, never its value")
+    cid = _learn_id(kind, text)
+    _append(learning_file(cwd), {"id": cid, "event": "seen", "kind": kind, "text": text, "source": source or "",
+                                 "at": now(), "plugin_version": plugin_version()})
+    return cid
+
+
+def learn_mark(cid, status, note=None, cwd=None):
+    if status not in LEARN_STATUS:
+        raise ValueError("status must be one of %s" % ", ".join(LEARN_STATUS))
+    if cid not in learn_list(include_closed=True, cwd=cwd):
+        raise ValueError("no learning candidate %s in this project" % cid)
+    _append(learning_file(cwd), {"id": cid, "event": status, "note": note or "", "at": now()})
+
+
+def learn_list(include_closed=False, cwd=None):
+    path = learning_file(cwd)
+    items = {}
+    if path.is_file():
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                r = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or "id" not in r:
+                continue
+            it = items.setdefault(r["id"], {"id": r["id"], "count": 0, "status": "open", "sources": []})
+            if r.get("event") == "seen":
+                it["count"] += 1
+                it.setdefault("kind", r.get("kind"))
+                it.setdefault("text", r.get("text"))
+                it.setdefault("first", r.get("at"))
+                it["last"] = r.get("at")
+                if r.get("source") and r["source"] not in it["sources"]:
+                    it["sources"].append(r["source"])
+                if it["status"] == "deferred":
+                    it["status"] = "open"
+            elif r.get("event") in LEARN_STATUS:
+                it["status"] = r["event"]
+                it["note"] = r.get("note", "")
+    return {k: v for k, v in items.items() if include_closed or v["status"] == "open"}
+
+
 # ---------- command line ----------
 
 def _jsonable(info):
@@ -376,18 +482,47 @@ def main(argv=None):
     sp.add_parser("where", help="print the runtime locations for this project and worktree (writes nothing)")
     ns = sp.add_parser("new-session", help="make a session folder for outbound or inbound work; print its path")
     ns.add_argument("--kind", choices=("outbound", "inbound"), required=True)
+    lp = sp.add_parser("learn", help="learning candidates for this project's skills and instructions")
+    lsp = lp.add_subparsers(dest="learn_cmd", required=True)
+    la = lsp.add_parser("add")
+    la.add_argument("--kind", choices=LEARN_KINDS, required=True)
+    la.add_argument("--text", required=True)
+    la.add_argument("--source", help="where it was seen, e.g. a session id or task id; no personal details")
+    ll = lsp.add_parser("list")
+    ll.add_argument("--all", action="store_true", help="also adopted, rejected and deferred candidates")
+    lm = lsp.add_parser("mark")
+    lm.add_argument("id")
+    lm.add_argument("--status", choices=LEARN_STATUS, required=True)
+    lm.add_argument("--note")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "where":
             info = _jsonable(identity())
             info["sessions_dir"] = sessions_dir().as_posix()
             info["local_env"] = local_env_path().as_posix()
+            info["learning"] = learning_file().as_posix()
             info["plugin_version"] = plugin_version()
             info["legacy_runtime_roots"] = [p.as_posix() for p in legacy_roots(identity()["runtime_root"])]
             print(json.dumps(info, ensure_ascii=False, indent=2))
             return 0
+        if a.cmd == "learn":
+            if a.learn_cmd == "add":
+                cid = learn_add(a.kind, a.text, a.source)
+                seen = learn_list(include_closed=True)[cid]["count"]
+                print("learning candidate %s recorded (%s, seen %d time(s)) in %s"
+                      % (cid, a.kind, seen, learning_file().as_posix()))
+            elif a.learn_cmd == "mark":
+                learn_mark(a.id, a.status, a.note)
+                print("learning candidate %s: %s" % (a.id, a.status))
+            else:
+                print(json.dumps(sorted(learn_list(a.all).values(), key=lambda x: (-x["count"], x.get("first") or "")),
+                                 ensure_ascii=False, indent=2))
+            return 0
         print(new_session(a.kind).as_posix())
         return 0
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     except PlaceError as e:
         print(str(e), file=sys.stderr)
         return 1

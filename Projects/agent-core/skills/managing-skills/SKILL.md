@@ -1,6 +1,6 @@
 ---
 name: managing-skills
-description: The process for every change to how Claude works in the current project - creating, updating, merging or retiring a skill, agent, command or hook, or a rule in CLAUDE.md (a hook also goes through deciding-on-hooks). Use when someone says "remember to keep doing this", "from now on...", "always/never do X here", "update this in the environment", "make this a skill", "turn this workflow into a skill", or when a skill misfires, overlaps another or is out of date. Researches how others solved the problem, builds a version for this setup (never a copy), checks it against every existing skill and instruction for conflicts, redundancy and bypass, then records and verifies it. Content from outside goes through vetting-inbound-skills first.
+description: The process for every change to how Claude works in the current project - creating, updating, merging or retiring a skill, agent, command or hook, or a rule in CLAUDE.md (a hook also goes through deciding-on-hooks). Use when someone says "remember to keep doing this", "from now on...", "always/never do X here", "update this in the environment", "make this a skill", "turn this workflow into a skill", when a skill misfires, overlaps another or is out of date, or to review the project's learning candidates ("what have we learned", "initialise AgentCore here"). Researches how others solved the problem, builds a version for this setup (never a copy), checks it against every existing skill and instruction for conflicts, redundancy and bypass, then records and verifies it. Content from outside goes through vetting-inbound-skills first.
 argument-hint: "[what should change, e.g. 'always run the linter before a commit']"
 ---
 
@@ -34,6 +34,8 @@ what kind of change it is:
 |---|---|
 | A rule that must hold every time | a clear instruction: a line in `CLAUDE.md` and the right skill's description and steps. A hook only when `deciding-on-hooks` shows it is the only way, and then it asks the user |
 | A fact every session needs at the start | a short line in `CLAUDE.md` |
+| A rule for certain files or folders only | a rule in `.claude/rules/[topic].md`, with `paths` frontmatter when it applies to some paths only |
+| Detailed domain knowledge, a playbook or a template | a reference file the right skill links to, loaded only when needed ([project-extensions.md](references/project-extensions.md)) |
 | A repeatable workflow or know-how loaded when relevant | a skill |
 | Isolated work with its own context | an agent in `.claude/agents/` (agents: [skill-authoring.md](references/skill-authoring.md), "Agents") |
 | Something specific to one person or one machine | that person's `local_env.md` in the AgentCore runtime directory (operating rules, "Where things live"), never `.claude/` or the project |
@@ -106,6 +108,25 @@ cannot establish.
 - Apply the fixes from step 4. Retiring a skill: delete its folder and its record together and say why
   in the commit message.
 
+## Learning candidates (batch review)
+
+Sessions record learning candidates in the runtime directory instead of interrupting the user
+(operating rules, "Core and project layers"). Review them together, when the user asks or at the end
+of a larger piece of work, never one by one:
+
+1. `python3 -I -B "${CLAUDE_PLUGIN_ROOT}/lib/agentcore_runtime.py" learn list` (most frequent first).
+2. For each: does it hold across sessions (seen more than once, or a verified fix)? Is it already
+   covered? Prefer improving an existing skill, rule or CLAUDE.md line over a new one; a new skill only
+   for a repeatable workflow with its own trigger. Most candidates end as one line or nothing.
+3. Put the proposals to the user in one short list (what, where, why), then make the accepted ones
+   through steps 1-6. Record the provenance in the `own` record's `why:` (the candidate id and what it
+   came from).
+4. Close each: `learn mark [id] --status adopted|rejected|deferred --note "[where or why]"`.
+
+Client- or project-specific knowledge stays in this project. A change that would help every project
+goes to the plugin's maintainers as a proposal ([project-extensions.md](references/project-extensions.md),
+"Proposing a change to the core").
+
 ## 6. Verify
 
 From the project root, in fresh sessions (a running session keeps the text it already loaded). If
@@ -118,7 +139,8 @@ claude -p "[a request that should use the skill]. Say which skill you would use 
 Run at least three should-trigger requests (one not using the skill's own words), two near misses that
 belong to a neighbouring skill, and one unrelated request. Look for the `Skill` tool call in the stream.
 Then run one realistic task end to end and check the result follows the skill. Report what you ran,
-what you saw and what you could not test. The change is finished when this passes.
+what you saw and what you could not test. The change is finished when this passes. Inside the
+Concierge pipeline no `claude` session is started: list these commands for the user as manual tests.
 
 ## Gotchas
 

@@ -62,6 +62,26 @@ content, `own` for what is written in the project through `managing-skills`.
 - This plugin's own files are not changed from a project session. A change to them is a proposal to
   the plugin's maintainers.
 
+## Core and project layers
+
+- **The core** is this plugin: versioned and released centrally, installed read-only into Claude's
+  plugin cache, the same for every project. Project work never edits it, never publishes to its
+  repository and never moves one project's knowledge into it or into another project.
+- **Project extensions** are the project's own `CLAUDE.md`, `.claude/rules/`, `.claude/skills/` and
+  `.claude/agents/`, and any references, templates, playbooks or decision records the project chose to
+  keep. They change only through `managing-skills` and survive every plugin update.
+- **Runtime** is the user's AgentCore runtime directory: session state, evidence, logs and learning
+  candidates, per project, outside every repository.
+- **Learning.** When work shows something the project's skills or instructions should keep (a repeated
+  correction, a workflow that worked, a recurring bug, a missing or outdated instruction), record it as
+  a learning candidate:
+  `python3 -I -B "${CLAUDE_PLUGIN_ROOT}/lib/agentcore_runtime.py" learn add --kind [kind] --text "[...]"`.
+  One or two general sentences, no secrets or personal details. Candidates are reviewed in batches
+  through `managing-skills`; they never interrupt the user one by one and never change anything by
+  themselves.
+- **A generalised improvement to the core** goes to the plugin's maintainers as a proposal, only after
+  `reviewing-outbound-content` and the user's go (the plugin's CONTRIBUTING.md).
+
 ## Where things live
 
 - The AgentCore runtime directory is this user's own folder outside every project: an absolute
@@ -98,8 +118,9 @@ in its brief as the user's go. The go comes from the user, in the main session.
 ## The Concierge pipeline (opt-in)
 
 `claude --agent agent-core:concierge` starts a session in which the Concierge plans the goal as
-tasks in a ledger and dispatches them to the executor, observer and judge agents. Nothing is done
-without the Judge's approval, and three attempts per task at most. Use it only that way: never
+tasks in a ledger and dispatches them to the executor (the Builder), observer and judge agents, in a
+fast, standard or strict mode with budgets the ledger enforces. No change is done without the Judge's
+approval, a retry needs a new approach, and repeated failures stop instead of looping. Use it only that way: never
 delegate to the Concierge from a normal session, and never make it the default `agent` in any
 settings file. In it, the rules above become gates (outbound, inbound, setup) that the Concierge
 runs, and the user's go is recorded against the exact reviewed payload and review (`task-ledger`).
