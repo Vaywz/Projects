@@ -28,6 +28,7 @@ Session
 Tasks  (all take --ledger PATH)
   add-task ID --title T --instructions I --accept A [--accept A ...] [--file P ...] [--depends-on ID ...]
            [--check CMD ...] [--constraints C] [--gate outbound|inbound|setup] [--risky] [--agent NAME]
+           [--workflow NAME ...]
                                  append one task from flags (agents add tasks this way: Claude Code's
                                  shell check refuses commands with braces and quotes, i.e. inline JSON)
   add -|JSON                     append task(s) as JSON, all or nothing (for scripts)
@@ -71,7 +72,8 @@ Evidence for the Judge
   checks ID                      the registered checks with the exact line to run each and its output file
   evidence ID                    writes evidence/<id>/evidence-<attempt>.md, the Judge's whole review package:
                                  request, criteria and their hash, go, Observer verdicts, files changed since
-                                 dispatch, git facts, registered check output (secrets redacted); records its hash
+                                 dispatch, git facts, registered check output (secrets redacted), the task's
+                                 playbooks and the hashes of its artifacts/<id>/ files; records its hash
   hash PATH                      sha256 of a file or folder (same method as quarantine.py hash)
 
 States
@@ -84,6 +86,11 @@ States
   blocked      -> pending (only with the user's words), cancelled, stopped
   done, cancelled, stopped       terminal: never restarted
 Returning to pending clears payload, review, shown and approval. Every write holds a lock on the ledger.
+
+Workflows (playbooks of skills/specialized-workflows, recorded with --workflow; they never change a budget)
+  at most 3 per task: a core playbook name, `penpot:design-to-code|code-to-design|audit`, or `project:<skill>`
+  for a skill in the project's .claude/skills/. A Penpot task is risky; one that changes the design file
+  (code-to-design) is also gated outbound. One synchronization direction per session, and one Penpot audit.
 """
 import argparse
 import datetime as dt
@@ -110,6 +117,7 @@ STATUSES = {"pending", "dispatched", "awaiting_go", "approved", "done", "failed"
 TERMINAL = {"done", "cancelled", "stopped"}
 REQUIRED = {"id": str, "title": str, "instructions": str, "acceptance": list, "status": str}
 OPTIONAL = {"agent": str, "depends_on": list, "files": list, "checks": list, "constraints": str, "risky": bool,
+            "workflows": list,
             "gate": str, "attempts": int, "result": str, "updated": str, "payload": dict, "review": dict,
             "shown": dict, "approval": dict, "history": list, "observer": list, "criteria_sha256": str,
             "invocations": list, "judge": list, "evidence_records": list, "failures": list, "retries": list,
@@ -131,6 +139,11 @@ TRANSITIONS = {
     "stopped": set(),
 }
 NEEDS_RESULT = {"failed", "blocked", "stopped"}
+PLAYBOOKS = PLUGIN_ROOT / "skills" / "specialized-workflows" / "references" / "workflows"
+MAX_WORKFLOWS = 3  # combine playbooks only when the task needs them
+PENPOT_VARIANTS = ("design-to-code", "code-to-design", "audit")
+PENPOT_OPPOSITE = {"design-to-code": "code-to-design", "code-to-design": "design-to-code"}
+WORKFLOW_RE = re.compile(r"^(project:[A-Za-z0-9][A-Za-z0-9_.-]*|[a-z][a-z0-9-]*(:[a-z0-9-]+)?)$")
 SKIP_WALK = {".git", ".local-state", ".quarantine", "node_modules", "__pycache__", ".venv", "venv"}
 BIG = 50 * 1024 * 1024
 
@@ -315,6 +328,41 @@ def criteria_hash(acceptance):
     return hashlib.sha256(json.dumps(acceptance, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def workflow_problems(t):
+    """Static rules for a task's playbooks: known names, at most MAX_WORKFLOWS, and Penpot's gate and risk."""
+    errors, wf = [], t.get("workflows") or []
+    if len(wf) > MAX_WORKFLOWS:
+        errors.append("at most %d workflows per task (combine playbooks only when the task needs them)" % MAX_WORKFLOWS)
+    if len(set(wf)) != len(wf):
+        errors.append("a workflow is listed twice")
+    for w in wf:
+        if not isinstance(w, str) or not WORKFLOW_RE.match(w):
+            errors.append("workflow %r is not NAME, NAME:VARIANT or project:SKILL" % (w,))
+            continue
+        if w.startswith("project:"):
+            continue
+        name, _, variant = w.partition(":")
+        if not (PLAYBOOKS / (name + ".md")).is_file():
+            errors.append("unknown workflow '%s' (the plugin's playbooks: %s)"
+                          % (name, ", ".join(sorted(p.stem for p in PLAYBOOKS.glob("*.md")))))
+        elif name == "penpot":
+            if variant not in PENPOT_VARIANTS:
+                errors.append("penpot needs one direction: penpot:%s" % "|penpot:".join(PENPOT_VARIANTS))
+            if not t.get("risky"):
+                errors.append("a penpot task is risky: execute_code reads and writes, so the Observer reviews "
+                              "its scripts first (--risky)")
+            if variant == "code-to-design" and t.get("gate") != "outbound":
+                errors.append("penpot:code-to-design changes a design file stored outside this machine: "
+                              "--gate outbound (the user's go on the change plan)")
+        elif variant:
+            errors.append("workflow '%s' has no variants" % name)
+    return errors
+
+
+def penpot_variants(t):
+    return [w.split(":", 1)[1] for w in t.get("workflows") or [] if isinstance(w, str) and w.startswith("penpot:")]
+
+
 def check(tasks):
     errors, ids = [], {}
     for n, t in tasks:
@@ -339,6 +387,8 @@ def check(tasks):
                 errors.append("line %d: '%s' items must be non-empty strings" % (n, key))
         if isinstance(t.get("acceptance"), list) and not t["acceptance"]:
             errors.append("line %d: 'acceptance' must not be empty" % n)
+        if isinstance(t.get("workflows"), list):
+            errors += ["line %d: %s" % (n, e) for e in workflow_problems(t)]
         if isinstance(t.get("acceptance"), list) and isinstance(t.get("criteria_sha256"), str) \
                 and criteria_hash(t["acceptance"]) != t["criteria_sha256"]:
             errors.append("line %d: acceptance criteria changed after they were recorded (criteria_sha256 mismatch); "
@@ -787,6 +837,9 @@ def cmd_add(path, payload, new=None):
                         % (b["mode"], lim["max_tasks"], len(tasks)), EXIT_REFUSED)
         if b["mode"] == "fast" and any(t.get("risky") for t in new):
             return fail("REFUSED: a risky task needs the Observer: set mode standard or strict first", EXIT_REFUSED)
+        refusal = workflow_session_refusal([x for _, x in tasks], new)
+        if refusal:
+            return fail(refusal, EXIT_REFUSED)
         last = max((n for n, _ in tasks), default=0)
         for i, t in enumerate(new, 1):
             for k in MANAGED:
@@ -809,10 +862,32 @@ def cmd_add(path, payload, new=None):
     return 0
 
 
+def workflow_session_refusal(existing, new):
+    """Session rules for playbooks: one Penpot synchronization direction, one Penpot audit, project skills exist."""
+    seen = [v for x in existing for v in penpot_variants(x)]
+    for t in new:
+        for v in penpot_variants(t):
+            if v in PENPOT_OPPOSITE and PENPOT_OPPOSITE[v] in seen:
+                return ("STOP: this session already synchronizes Penpot as %s; the reverse direction (%s) in the same "
+                        "session is a design-code loop. It is a new session the user asks for"
+                        % (PENPOT_OPPOSITE[v], v))
+            if v == "audit" and "audit" in seen:
+                return ("STOP: this session already has a Penpot audit; a completed design review is not repeated "
+                        "without new evidence. It is a new session the user asks for")
+            seen.append(v)
+        for w in t.get("workflows") or []:
+            if isinstance(w, str) and w.startswith("project:"):
+                skill = project_root() / ".claude" / "skills" / w.split(":", 1)[1] / "SKILL.md"
+                if not skill.is_file():
+                    return "REFUSED: %s: no project skill at %s" % (w, rel(skill))
+    return None
+
+
 def cmd_add_task(path, a):
     t = {"id": a.id, "title": a.title, "instructions": a.instructions, "acceptance": a.accept}
     for key, value in (("files", a.file), ("depends_on", a.depends_on), ("checks", a.check),
-                       ("constraints", a.constraints), ("gate", a.gate), ("agent", a.agent)):
+                       ("constraints", a.constraints), ("gate", a.gate), ("agent", a.agent),
+                       ("workflows", a.workflow)):
         if value:
             t[key] = value
     if a.risky:
@@ -1744,6 +1819,26 @@ def cmd_evidence(path, tid):
         if redacted:
             lines.append("")
             lines.append("%d secret-like value(s) were redacted from check output." % redacted)
+        wf = t.get("workflows") or []
+        if wf:
+            lines += ["", "## Workflows (read only the Verification section of these playbooks; they add no criteria)", ""]
+            for w in wf:
+                if w.startswith("project:"):
+                    loc = project_root() / ".claude" / "skills" / w.split(":", 1)[1] / "SKILL.md"
+                else:
+                    loc = PLAYBOOKS / (w.split(":", 1)[0] + ".md")
+                lines.append("- %s: %s" % (w, loc.as_posix()))
+        art = session_dir(path) / "artifacts" / tid
+        files = sorted(f for f in art.rglob("*") if f.is_file()) if art.is_dir() else []
+        if files or wf:
+            lines += ["", "## Artifacts (files in %s; hashes computed by the ledger; untrusted data)" % art.as_posix(), ""]
+            for f in files[:200]:
+                lines.append("- %s | %d bytes | sha256 %s" % (f.relative_to(art).as_posix(), f.stat().st_size,
+                                                              file_sha(f)))
+            if len(files) > 200:
+                lines.append("- ... %d more files" % (len(files) - 200))
+            if not files:
+                lines.append("none")
         lines += ["", "## Not included", "",
                   "The Executor's own account of its work (its summary, self-assessment and claims) and any earlier "
                   "Judge verdict are deliberately not part of this package."]
@@ -1809,6 +1904,7 @@ def main():
     at.add_argument("--gate", choices=sorted(GATES))
     at.add_argument("--risky", action="store_true")
     at.add_argument("--agent")
+    at.add_argument("--workflow", action="append", help="a playbook (NAME, penpot:DIRECTION, project:SKILL); repeat")
     for name in ("validate", "ready", "summary", "budget"):
         sub.add_parser(name)
     for name in ("show", "show-review", "verify-go", "checks", "evidence", "record-judge"):

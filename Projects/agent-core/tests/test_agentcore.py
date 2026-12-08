@@ -18,6 +18,11 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parents[1]
 TASKS = PLUGIN / "skills" / "task-ledger" / "scripts" / "tasks.py"
 RUNTIME = PLUGIN / "lib" / "agentcore_runtime.py"
+WORKFLOWS = PLUGIN / "skills" / "specialized-workflows" / "scripts" / "workflows.py"
+CORE_SKILLS = {"deciding-on-hooks", "humanizing-outbound-writing", "managing-skills", "operating-rules",
+               "pushing-configuration", "reviewing-outbound-content", "task-ledger", "vetting-inbound-skills"}
+PENPOT_BUILDER_TOOLS = {"mcp__penpot__high_level_overview", "mcp__penpot__penpot_api_info",
+                        "mcp__penpot__export_shape", "mcp__penpot__execute_code"}
 GOAL = "Fix the greeting in hello.txt so that it says hello world"
 
 
@@ -630,6 +635,179 @@ class Learning(LedgerTestCase):
         self.assertEqual(json.loads(out), [])
 
 
+class Workflows(unittest.TestCase):
+    """The router, detection and design checks of skills/specialized-workflows (no ledger)."""
+
+    SECTIONS = ("## Trigger", "## Preconditions", "## Tools", "## Steps", "## Acceptance criteria",
+                "## Verification", "## Stop conditions", "## Rollback")
+
+    def setUp(self):
+        self.env = Env()
+
+    def tearDown(self):
+        self.env.close()
+
+    def W(self, *args):
+        return self.env.run(WORKFLOWS, *args)
+
+    def suggested(self, text, *extra):
+        code, out, err = self.W("suggest", "--text", text, *extra)
+        self.assertEqual(code, 0, err)
+        return re.findall(r"workflow (\S+)", out), re.findall(r"(?m)^ +stack +(\S+)", out), out
+
+    def test_every_playbook_is_complete(self):
+        files = sorted((PLUGIN / "skills" / "specialized-workflows" / "references" / "workflows").glob("*.md"))
+        self.assertEqual({f.stem for f in files}, {"architecture", "backend", "frontend", "ux-ui", "database", "qa",
+                                                   "devops", "security", "performance", "seo", "visual-qa", "penpot"})
+        for f in files:
+            fm, body = frontmatter(f)
+            self.assertEqual(fm.get("name"), f.stem)
+            self.assertTrue(fm.get("triggers"), f.stem)
+            self.assertIn(fm.get("min_mode"), ("standard", "strict"), f.stem)
+            for s in self.SECTIONS:
+                self.assertIn(s, body, "%s lacks %s" % (f.stem, s))
+            self.assertIn("never adds scope", body, f.stem)
+            self.assertLess(len(body.splitlines()), 120, "%s is too long for an on-demand playbook" % f.stem)
+            for stack in [x.strip() for x in fm.get("stacks", "").split(",") if x.strip()]:
+                self.assertTrue((PLUGIN / "skills" / "specialized-workflows" / "references" / "stacks"
+                                 / (stack + ".md")).is_file(), "%s names unknown stack %s" % (f.stem, stack))
+
+    def test_routing_loads_only_what_the_task_needs(self):
+        self.assertEqual(self.suggested("fix the typo in README line 3")[0], [])
+        names, _, out = self.suggested("fix the typo in README line 3")
+        self.assertIn("NO WORKFLOW", out)
+        self.assertEqual(self.suggested("add an API endpoint with input validation")[0], ["backend"])
+        self.assertEqual(set(self.suggested("add an API endpoint with input validation and a migration for the "
+                                            "orders table")[0]), {"backend", "database"})
+        self.assertEqual(self.suggested("check canonical and hreflang tags on the German pages")[0], ["seo"])
+        self.assertEqual(self.suggested("review the login for XSS and CSRF")[0], ["security"])
+        many = "api endpoint validation migration schema docker pipeline canonical responsive button xss penpot"
+        self.assertLessEqual(len(self.suggested(many)[0]), 2)
+        self.assertLessEqual(len(self.suggested(many, "--max", "9")[0]), 3)
+
+    def test_penpot_only_when_named_and_always_kept_when_named(self):
+        self.assertNotIn("penpot", self.suggested("audit the design tokens and colour palette of the checkout")[0])
+        names = self.suggested("audit the responsive layout, typography scale, colour palette, design tokens and "
+                               "design system in the Penpot file")[0]
+        self.assertIn("penpot", names)
+
+    def test_detect_reads_known_files_only_and_prints_no_values(self):
+        e = self.env
+        e.write("composer.json", json.dumps({"require": {"laravel/framework": "^11.0"}}))
+        e.write("artisan", "")
+        e.write("package.json", json.dumps({"dependencies": {"react": "^18", "@inertiajs/react": "^1"}}))
+        e.write(".mcp.json", json.dumps({"mcpServers": {"penpot": {"url": "https://x/mcp?userToken=SECRETVALUE123"}}}))
+        deep = e.project / "vendor" / "pkg" / "sub"
+        deep.mkdir(parents=True)
+        (deep / "manage.py").write_text("", encoding="utf-8")
+        (deep / "Dockerfile").write_text("FROM x", encoding="utf-8")
+        before = sorted(str(p) for p in e.project.rglob("*"))
+        code, out, err = self.W("detect", "--root", str(e.project))
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        techs = {t["name"] for t in data["technologies"]}
+        self.assertTrue({"php", "php-laravel", "react", "inertia", "node"} <= techs, techs)
+        self.assertFalse({"django", "docker"} & techs, "nested files must not be found: no repository walk")
+        self.assertEqual(data["project"]["mcp_servers_project_scope"], ["penpot"])
+        self.assertNotIn("SECRETVALUE123", out)
+        self.assertEqual(before, sorted(str(p) for p in e.project.rglob("*")), "detect writes nothing")
+        names, stacks, _ = self.suggested("add input validation to the orders endpoint", "--root", str(e.project))
+        self.assertEqual(names, ["backend"])
+        self.assertEqual([Path(s).stem for s in stacks], ["node", "php-laravel"])
+
+    def test_contrast_and_token_checks(self):
+        code, out, _ = self.W("contrast", "#777", "#fff", "--min", "4.5")
+        self.assertEqual(code, 1)
+        self.assertIn("4.47:1", out)
+        self.assertEqual(self.W("contrast", "#000000", "rgb(255, 255, 255)", "--min", "4.5")[0], 0)
+        self.assertEqual(self.W("contrast", "nonsense", "#fff")[0], 2)
+        e = self.env
+        e.write("tokens.css", ":root {\n  --color-primary: #FFF;\n  --space-2: 8px; /* comment */\n  --radius: 4px;\n}\n")
+        e.write("tokens.json", json.dumps({"$metadata": {"tokenSetOrder": ["core"]}, "core": {
+            "color": {"primary": {"$value": "#ffffff", "$type": "color"}}, "space": {"2": {"$value": "12px"}}}}))
+        code, out, _ = self.W("tokens-diff", str(e.project / "tokens.css"), str(e.project / "tokens.json"))
+        self.assertEqual(code, 1)
+        self.assertIn("DIFFERENT  space-2: 8px | 12px", out)
+        self.assertIn("ONLY IN A  radius", out)
+        self.assertNotIn("color-primary", out)
+        code, out, _ = self.W("tokens-diff", str(e.project / "tokens.css"), str(e.project / "tokens.json"),
+                              "--only", "color.primary")
+        self.assertEqual(code, 0, out)
+
+
+class WorkflowLedger(LedgerTestCase):
+    """Workflows on ledger tasks: validation, Penpot session rules, unchanged budgets, review-package sections."""
+
+    def wtask(self, tid, *extra):
+        return self.env.T("add-task", tid, "--title", "Task " + tid, "--instructions", "do it", "--accept", "ok",
+                          *extra)
+
+    def test_workflows_are_validated_and_do_not_change_budgets(self):
+        e = self.env.start("standard")
+        limits = json.loads(e.ok("budget"))["hard_limits_enforced_by_the_ledger"]
+        self.assertEqual(self.wtask("T1", "--workflow", "backend", "--workflow", "database")[0], 0)
+        self.assertEqual(e.show("T1")["workflows"], ["backend", "database"])
+        self.assertEqual(json.loads(e.ok("budget"))["hard_limits_enforced_by_the_ledger"].keys(), limits.keys())
+        code, out, _ = self.wtask("T2", "--workflow", "nosuch")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown workflow", out)
+        code, out, _ = self.wtask("T2", *sum((["--workflow", w] for w in ("backend", "database", "qa", "seo")), []))
+        self.assertEqual(code, 1)
+        self.assertIn("at most 3", out)
+        self.assertEqual(self.wtask("T2", "--workflow", "backend:extra")[0], 1)
+        self.assertEqual(self.wtask("T2", "--workflow", "project:missing-skill")[0], 2)
+        skill = e.project / ".claude" / "skills" / "orders-api"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: orders-api\ndescription: x\n---\n", encoding="utf-8")
+        self.assertEqual(self.wtask("T2", "--workflow", "project:orders-api")[0], 0)
+        self.assertEqual(self.wtask("T3", "--workflow", "frontend")[0], 0)
+        code, out, err = self.wtask("T4", "--workflow", "frontend")
+        self.assertEqual(code, 2, "the task cap still applies to tasks with workflows")
+        self.assertIn("BUDGET", err)
+
+    def test_penpot_needs_risk_gate_and_one_direction(self):
+        e = self.env.start("standard")
+        self.assertIn("risky", self.wtask("T1", "--workflow", "penpot:design-to-code")[1])
+        self.assertEqual(self.wtask("T1", "--workflow", "penpot")[0], 1)
+        code, out, _ = self.wtask("T1", "--workflow", "penpot:code-to-design", "--risky")
+        self.assertEqual(code, 1)
+        self.assertIn("--gate outbound", out)
+        self.assertEqual(self.wtask("T1", "--workflow", "penpot:design-to-code", "--risky")[0], 0)
+        code, _, err = self.wtask("T2", "--workflow", "penpot:code-to-design", "--risky", "--gate", "outbound")
+        self.assertEqual(code, 2)
+        self.assertIn("reverse direction", err)
+        self.assertEqual(self.wtask("T2", "--workflow", "penpot:audit", "--risky")[0], 0)
+        code, _, err = self.wtask("T3", "--workflow", "penpot:audit", "--risky")
+        self.assertEqual(code, 2)
+        self.assertIn("not repeated", err)
+        e2 = Env().start("fast")
+        try:
+            code, _, err = e2.T("add-task", "T1", "--title", "t", "--instructions", "i", "--accept", "a",
+                                "--workflow", "penpot:audit", "--risky")
+            self.assertEqual(code, 2, "fast mode has no Observer, so no Penpot task")
+        finally:
+            e2.close()
+
+    def test_review_package_lists_playbooks_and_hashed_artifacts(self):
+        e = self.env.start("standard")
+        self.assertEqual(self.wtask("T1", "--workflow", "visual-qa")[0], 0)
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        art = Path(e.ledger).parent / "artifacts" / "T1"
+        art.mkdir(parents=True)
+        (art / "manifest.md").write_text("| file | source |\n", encoding="utf-8")
+        (art / "home-360.png").write_bytes(b"\x89PNG fake")
+        e.ok("finish", inv, "--status", "completed")
+        e.evidence("T1")
+        pkg = Path(e.show("T1")["evidence_records"][-1]["path"])
+        text = pkg.read_text(encoding="utf-8")
+        self.assertIn("## Workflows", text)
+        self.assertIn("visual-qa.md", text)
+        self.assertRegex(text, r"home-360\.png \| 9 bytes \| sha256 [0-9a-f]{64}")
+        self.assertIn("manifest.md", text)
+        self.assertFalse((e.project / "artifacts").exists(), "artifacts stay in the runtime session folder")
+
+
 def frontmatter(path):
     text = path.read_text(encoding="utf-8")
     end = text.index("\n---", 3)
@@ -664,19 +842,45 @@ class Definitions(unittest.TestCase):
 
     def test_skills_keep_their_frontmatter(self):
         names = sorted(p.name for p in (PLUGIN / "skills").iterdir() if (p / "SKILL.md").is_file())
-        self.assertEqual(len(names), 8)
+        self.assertEqual(set(names), CORE_SKILLS | {"specialized-workflows"})
         for n in names:
             fm, _ = frontmatter(PLUGIN / "skills" / n / "SKILL.md")
             self.assertEqual(fm.get("name"), n)
             self.assertLessEqual(len(fm.get("description", "")), 1536, n)
 
+    def test_mcp_tools_only_for_the_builder(self):
+        fm, _ = frontmatter(PLUGIN / "agents" / "executor.md")
+        tools = {x.strip() for x in fm["tools"].split(",")}
+        self.assertEqual({x for x in tools if x.startswith("mcp__")}, PENPOT_BUILDER_TOOLS)
+        self.assertFalse(any("*" in x for x in tools), "no wildcard grant")
+        denied = {x.strip() for x in fm["disallowedTools"].split(",")}
+        self.assertEqual(denied, {"mcp__penpot__submit_feedback", "mcp__penpot__import_image"})
+        for name in ("judge", "observer", "concierge"):
+            fm, _ = frontmatter(PLUGIN / "agents" / (name + ".md"))
+            self.assertNotIn("mcp__", fm["tools"], name)
+            self.assertEqual(fm.get("disallowedTools"), "mcp__penpot__*", name)
+
+    def test_no_credentials_or_private_details(self):
+        patterns = [r"userToken=(?!YOUR_MCP_KEY)[A-Za-z0-9]{6,}", r"-----BEGIN [A-Z ]*PRIVATE KEY", r"\bghp_[A-Za-z0-9]{20,}",
+                    r"\bsk-[A-Za-z0-9]{20,}", r"\bAKIA[0-9A-Z]{16}\b", r"[A-Za-z]:\\Users\\[A-Za-z]", r"/home/[a-z]",
+                    r"/Users/[A-Za-z]", r"[A-Za-z0-9._%+-]+@(?!example\.)[A-Za-z0-9-]+\.[a-z]{2,}"]
+        allowed = {"noreply@anthropic.com"}
+        hits = []
+        for f in PLUGIN.rglob("*"):
+            if not f.is_file() or ".git" in f.parts or f.suffix not in (".md", ".py", ".json", ".txt"):
+                continue
+            if f.name == "test_agentcore.py":
+                continue
+            text = f.read_text(encoding="utf-8", errors="replace")
+            for pat in patterns:
+                for m in re.finditer(pat, text):
+                    if m.group(0) not in allowed:
+                        hits.append("%s: %s" % (f.relative_to(PLUGIN), m.group(0)))
+        self.assertEqual(hits, [])
+
     def test_versions_agree(self):
         plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        # The marketplace sits beside the plugin in a standalone repository, or at the root of a
-        # repository that holds the plugin in a subfolder (Projects/agent-core/).
-        market_file = next(p / ".claude-plugin" / "marketplace.json" for p in (PLUGIN, *PLUGIN.parents)
-                           if (p / ".claude-plugin" / "marketplace.json").is_file())
-        market = json.loads(market_file.read_text(encoding="utf-8"))
+        market = json.loads((PLUGIN / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["name"], "agent-core")
         entry = [p for p in market["plugins"] if p["name"] == "agent-core"][0]
         self.assertEqual(entry["version"], plugin["version"])

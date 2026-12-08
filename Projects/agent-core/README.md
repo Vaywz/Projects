@@ -1,11 +1,12 @@
 # AgentCore
 
-AgentCore (`agent-core`, version 0.2.0) is HITEXIS's Claude Code plugin for any project: a review
+AgentCore (`agent-core`, version 0.4.0) is HITEXIS's Claude Code plugin for any project: a review
 before anything leaves the machine, vetting before anything comes in, one process for changing skills
 and instructions (with controlled project learning), instructions instead of hooks, pull requests only
-for Claude configuration repositories, and the opt-in Concierge pipeline, in which every task is
-planned in a ledger, done by a Builder and checked by an independent Judge, within a fast, standard or
-strict budget that the ledger enforces.
+for Claude configuration repositories, the opt-in Concierge pipeline, in which every task is planned
+in a ledger, done by a Builder and checked by an independent Judge, within a fast, standard or strict
+budget that the ledger enforces, and on-demand specialized workflows (backend, frontend, UX/UI, DevOps,
+SEO and more, with optional visual QA and Penpot) that load only when a task needs them.
 
 AgentCore was previously distributed as `hitexis-hive-mind` from the marketplace `hitexis`. To move
 an existing installation, see [Upgrading from hitexis-hive-mind](#upgrading-from-hitexis-hive-mind).
@@ -22,7 +23,8 @@ What changed: [CHANGELOG.md](CHANGELOG.md).
 ## Layout
 
 ```
-.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.2.0)
+.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.4.0)
+.claude-plugin/marketplace.json     marketplace "agent-core", listing this folder as its plugin
 .gitattributes                      LF line endings in the repository, for every OS
 agents/                             concierge, executor, judge, observer
 lib/agentcore_runtime.py            the AgentCore runtime directory: locations, isolation, sessions
@@ -34,8 +36,10 @@ skills/vetting-inbound-skills/      quarantine and vetting of outside content (r
 skills/managing-skills/             every change to skills, agents, hooks and CLAUDE.md (references, scripts/inventory.py)
 skills/deciding-on-hooks/           hook requests: instructions first; a hook asks, never blocks
 skills/task-ledger/                 the Concierge's ledger, budgets and gates (references/gates.md, scripts/tasks.py)
+skills/specialized-workflows/       router, playbooks (references/workflows/), stack notes (references/stacks/), scripts/workflows.py
 docs/decisions/                     architecture decision records
-docs/optional-integrations.md       designs for optional extensions (OpenAI Observer, Codex, Penpot, security readiness)
+docs/penpot-setup.md                optional Penpot MCP setup and authentication (the user's own)
+docs/optional-integrations.md       designs for optional extensions (OpenAI Observer, Codex, security readiness); Penpot pointer
 tests/test_agentcore.py             deterministic tests (standard library; no agents, models or network)
 CONTRIBUTING.md                     maintenance, release and how projects propose core changes
 ```
@@ -48,9 +52,9 @@ standard library only.
 | Agent | Model, effort, turns | Tools | Role |
 |---|---|---|---|
 | `agent-core:concierge` | Sonnet, medium | the three agents below only, TaskStop, Skill, Read, Glob, Grep, Bash (ledger script and registered read-only checks), AskUserQuestion | main session only: chooses the mode, plans, dispatches, collects evidence, records the request, verdicts and the user's go; never implements |
-| `agent-core:executor` (the Builder) | Sonnet, medium, 20 | Read, Glob, Grep, Edit, Write, Bash, PowerShell, Skill, WebFetch, WebSearch | does one task and reports facts; no agents, nested sessions, MCP connectors, publishing or messaging tools |
-| `agent-core:judge` | Sonnet, medium, 8 | Read, Glob, Grep | clean-room review of the ledger's evidence package against fixed criteria; bound verdict |
-| `agent-core:observer` | Haiku, low, 6 | Read, Glob, Grep | reviews risky plans (SAFETY) and failure histories (LOOP); never the final acceptance |
+| `agent-core:executor` (the Builder) | Sonnet, medium, 20 | Read, Glob, Grep, Edit, Write, Bash, PowerShell, Skill, WebFetch, WebSearch; four Penpot tools when the user has connected Penpot (`submit_feedback`, `import_image` disallowed) | does one task, following the playbooks its brief names, and reports facts; no agents, nested sessions, other MCP connectors, publishing or messaging tools |
+| `agent-core:judge` | Sonnet, medium, 8 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | clean-room review of the ledger's evidence package, including design and screenshot artifacts, against fixed criteria; bound verdict |
+| `agent-core:observer` | Haiku, low, 6 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | reviews risky plans (SAFETY), including every Penpot script, and failure histories (LOOP); never the final acceptance |
 
 A stronger model can be passed for one call when the work is genuinely complex (for example the
 Observer on a strict plan). An optional independent tester is not a separate agent: deterministic
@@ -110,6 +114,71 @@ Attempts never exceed 3. When a budget runs out the session ends with the best p
 AWAITING_APPROVAL (a gate waits for your go), ASK_USER (only you can answer), BLOCKED (access,
 permission or information missing).
 
+## Specialized workflows
+
+Domain work loads one or two short playbooks instead of a specialist agent. The existing agents adopt
+them; budgets, gates and the Judge stay exactly as above
+([decision 0007](docs/decisions/0007-specialized-workflows-as-playbooks.md)).
+
+| Playbook | For |
+|---|---|
+| `architecture` | structure, boundaries, interfaces, technology choices (min. strict) |
+| `backend` | business logic, APIs, validation, authorization, error handling |
+| `frontend` | components, styling, responsive behaviour, accessibility, design-system use |
+| `ux-ui` | flows, layout plans, tokens, accessibility review, design audits |
+| `database` | schema, migrations, queries, indexes, integrity |
+| `qa` | tests, regression coverage, verification |
+| `devops` | containers, CI/CD, web server configuration, deployment |
+| `security` | reviews and fixes within an explicit, authorised scope (min. strict) |
+| `performance` | measured improvements |
+| `seo` | metadata, canonicals, indexability, structured data, multilingual consistency |
+| `visual-qa` | optional: screenshots, design exports, tokens, the project's own Playwright |
+| `penpot` | optional: design-to-code, code-to-design or audit of one named Penpot file |
+
+How a task is routed: `workflows.py detect` reads a fixed list of configuration files at the project's
+top level (composer.json, package.json, manage.py, pyproject.toml, Dockerfile, compose files, CI files,
+migration folders and similar; never the whole repository); `workflows.py suggest` picks at most two
+playbooks and the stack notes of detected technologies they use; project skills and rules for the same
+domain come first. A plain task (a typo, a question) loads nothing. Each playbook's acceptance criteria
+are a template: only those the request needs are used, and they never widen it.
+
+Activation examples. Nothing to switch on; the wording of the task routes it:
+
+- "Add a `POST /orders` endpoint with validation and the migration for it" -> `backend` + `database`
+  (with the Laravel or Django note if detected).
+- "Make the pricing page responsive and fix the focus states" -> `frontend`.
+- "Check canonical and hreflang tags on the German pages" -> `seo`.
+- "Pipeline: deploy the Docker image after tests" -> `devops`; the deploy itself is an outbound task.
+- "Review the login flow for XSS and CSRF" -> `security`, strict mode.
+- "Compare the checkout page with the Penpot file 'Shop v2', frame 'Checkout'" -> `penpot`
+  (`penpot:design-to-code` or `penpot:audit`) + `ux-ui` or `visual-qa`.
+
+To see what would load: `python3 -I -B "[plugin folder]/skills/specialized-workflows/scripts/workflows.py"
+suggest --text "[the task]"` from the project. A project's own workflow is a project skill
+(`managing-skills`), used with `--workflow project:[skill]`; it never goes into the plugin.
+
+### Penpot (optional, experimental)
+
+**Status: experimental.** The Penpot integration has not yet been verified against live Penpot MCP tool access, and its approval gates have not been exercised end to end. Use it only on a scratch file until both are verified.
+
+Penpot works only after you set up Penpot's MCP server yourself and name it `penpot`
+([docs/penpot-setup.md](docs/penpot-setup.md)): Penpot's remote server with sign-in (recommended), with
+an MCP key, or a local server (Node.js 20+). The plugin installs no server, connects no account and
+stores no key. Without Penpot, design tasks continue with `ux-ui`, `frontend` and `visual-qa` from code,
+tokens and screenshots.
+
+Security limits ([decision 0008](docs/decisions/0008-penpot-tool-access-and-role-separation.md)):
+
+- Only the Builder has Penpot tools; the Judge, Observer and Concierge never do. `execute_code` reads
+  and writes, so every Penpot task is risky (the Observer reads each script) and a design change is
+  outbound (your go on the exact scripts; save a Penpot version first).
+- The connected file must be the one you named; one sync direction and one audit per session.
+- The Judge sees exports, not the file: claims about the file are only as good as the exports made
+  after the change.
+- Penpot's own permission prompts stay yours: do not allow `mcp__penpot__execute_code` permanently.
+- That Claude Code resolves single full MCP tool names in a plugin agent's `tools` list is inferred from
+  its documentation; confirm it in the first live session (manual test 9).
+
 ## Projects: initialisation and learning
 
 The plugin is the stable core; what a project learns stays in that project
@@ -128,9 +197,9 @@ The plugin is the stable core; what a project learns stays in that project
    as outbound, and proposed to the maintainers ([CONTRIBUTING.md](CONTRIBUTING.md)). Nothing is
    promoted automatically.
 
-Details: `skills/managing-skills/references/project-extensions.md`, including Claude Code and Codex in
-one project. Optional integrations (an OpenAI-model Observer, Codex, Penpot, security readiness) are
-designs only in this version: [docs/optional-integrations.md](docs/optional-integrations.md).
+Details: `skills/managing-skills/references/project-extensions.md`. Penpot is an optional workflow
+(above); the other optional integrations (an OpenAI-model Observer, Codex, security readiness) are
+designs only and not part of this version: [docs/optional-integrations.md](docs/optional-integrations.md).
 
 ## Runtime state: outside every project
 
@@ -180,27 +249,29 @@ plugin never writes to, moves or deletes that folder.
 
 ## Distribution through GitHub
 
-AgentCore is published in the public repository
-[Vaywz/Projects](https://github.com/Vaywz/Projects), in the folder `Projects/agent-core/`. The repository's
-root `.claude-plugin/marketplace.json` is the marketplace `agent-core` and lists the plugin with
-`"source": "./Projects/agent-core"`. `Projects/agent-core/.gitattributes` keeps every text file of the plugin with LF
-endings in the repository, so the scripts and skills are byte-identical on Windows, macOS and Linux
-checkouts. The plugin writes no runtime state into its own folder, so it needs no `.gitignore`.
-Pushing the repository is outbound and goes through `reviewing-outbound-content`.
+The repository root is this folder: `.claude-plugin/marketplace.json` lists the plugin with
+`"source": "./"`, so the repository is both the marketplace `agent-core` and the plugin `agent-core`.
+`.gitattributes` keeps every text file with LF endings in the repository, so the scripts and skills
+are byte-identical on Windows, macOS and Linux checkouts. The plugin writes no runtime state into its
+own folder, so the repository needs no `.gitignore`.
+
+The repository name is decided when it is created; `hitexis-it/agent-core` below is the proposal.
+Change it in the commands if it differs. A private repository works with each person's own git
+credentials. Pushing the repository is outbound and goes through `reviewing-outbound-content`.
 
 ## Install
 
 Each person runs these once; nothing is written into any project or into Claude's settings files by
-hand. Two sources work the same way: the GitHub repository, or a local clone of the whole
-repository (the marketplace file is at its root, not in `Projects/agent-core/`).
+hand. Two sources work the same way: the GitHub repository, or a local copy of this folder (a clone,
+a shared drive, an unpacked archive).
 
 ### Windows (PowerShell)
 
 ```powershell
-# 1. Add the marketplace: the public GitHub repository ...
-$source = "Vaywz/Projects"
-#    ... or a local clone of the repository instead:
-# $source = "D:\path	o\Projects"
+# 1. Add the marketplace: the GitHub repository (uses your own git credentials) ...
+$source = "hitexis-it/agent-core"
+#    ... or a local copy of this folder instead:
+# $source = "D:\path\to\agent-core"
 claude plugin marketplace add $source
 
 # 2. Install the plugin for your user (all projects)
@@ -214,10 +285,10 @@ python3 --version
 ### macOS and Linux (bash or zsh)
 
 ```bash
-# 1. Add the marketplace: the public GitHub repository ...
-source_ref="Vaywz/Projects"
-#    ... or a local clone of the repository instead:
-# source_ref="$HOME/path/to/Projects"
+# 1. Add the marketplace: the GitHub repository (uses your own git credentials) ...
+source_ref="hitexis-it/agent-core"
+#    ... or a local copy of this folder instead:
+# source_ref="$HOME/path/to/agent-core"
 claude plugin marketplace add "$source_ref"
 
 # 2. Install the plugin for your user (all projects)
@@ -229,7 +300,7 @@ python3 --version
 ```
 
 Steps 1 and 2 can also be one command (Claude Code 2.1.275 or later):
-`claude plugin install agent-core --marketplace Vaywz/Projects`.
+`claude plugin install agent-core --marketplace hitexis-it/agent-core`.
 
 ## Upgrading from hitexis-hive-mind
 
@@ -285,6 +356,10 @@ claude plugin update agent-core@agent-core
 Then restart Claude Code (running sessions keep the old version). For a local-copy marketplace,
 replace the folder's contents with the new version first. Runtime state in the AgentCore runtime
 directory and every project's own `CLAUDE.md` and `.claude/` are kept across updates.
+
+From 0.2.0 to 0.4.0: nothing to migrate. Running sessions continue (their tasks have no `workflows`);
+restart Claude Code to load the new skill and agent definitions. Penpot is optional and needs your own
+setup.
 
 From 0.1.1 to 0.2.0: finish running Concierge sessions first if you can. A session started with 0.1.1
 continues after `T mode standard` (or another mode); its earlier agent calls were not counted, a
@@ -384,6 +459,16 @@ suite.
    instructions; a late result reported as STALE.
 7. **Models**: in `/tasks` or the transcript, the Judge and Builder run on Sonnet and the Observer on
    Haiku.
+8. **Routing**: in a Laravel or Node project, "add input validation to the orders endpoint". Expect
+   `W detect` and `W suggest`, only `backend.md` (and the stack note) read, a task with
+   `--workflow backend`, and the Judge's package listing that playbook. "Fix the typo in README" loads
+   no playbook.
+9. **Penpot tool separation** (only with Penpot set up, on a scratch file): a `penpot:audit` task.
+   Expect the Builder to call `high_level_overview` and to confirm the file first, the Observer to see
+   the scripts, exports under `artifacts/[ID]/`, and no Penpot tool available to the Judge or Observer.
+   Without Penpot: expect one line saying it is not connected and a local `ux-ui` result.
+10. **Penpot write** (scratch file only): a `penpot:code-to-design` task stops at AWAITING_APPROVAL with
+    `penpot.txt` shown; nothing changes in Penpot before your go.
 
 ## Coming from 0.1.0
 
@@ -396,46 +481,17 @@ then the skills still read it at the root.
 ## Validate
 
 ```
+claude plugin validate .claude-plugin/plugin.json
 claude plugin validate .claude-plugin/marketplace.json
-claude plugin validate Projects/agent-core/.claude-plugin/plugin.json
-claude plugin validate Projects/agent-core
+claude plugin validate .
 ```
 
-Run from the repository root. Exit code 0 is a pass (warnings allowed); `--strict` treats warnings as errors.
+Run from this folder. Exit code 0 is a pass (warnings allowed); `--strict` treats warnings as errors.
 The deterministic test suite (standard library only, about a minute, no agents or network):
 
 ```
-python3 -B Projects/agent-core/tests/test_agentcore.py
+python3 -B tests/test_agentcore.py
 ```
-
-## Known limitations and untested areas
-
-What 0.2.0 was checked with: the deterministic test suite (41 tests), manifest validation, one live
-Concierge run each in `fast` and `standard` mode, a check that the Judge sees only its clean-room
-package, and synthetic (scripted, no live agents) `strict`-mode cases for anti-loop rules, repeated
-errors, terminal states, stale results and Judge binding. Not covered:
-
-- **`strict` mode has no live end-to-end run.** Its Observer LOOP review before a third attempt, the
-  five-task and 40-invocation budgets and two agents at a time were checked only by scripted ledger
-  calls.
-- **Live runs covered one OS and one Claude Code version** (Windows, the version under Requirements).
-  macOS and Linux paths for the runtime directory are covered by the deterministic tests only.
-- **Migration of a running 0.1.1 Concierge session** (`T mode ...` before it continues) was not
-  exercised live.
-- **`TaskStop` and `cancel`** depend on Claude Code stopping the agent; the ledger records whether it
-  did but cannot force it.
-- **Model, effort and turn settings** in the agent definitions are applied by Claude Code; a version
-  that ignores a field runs the agent with its own defaults, and the turn limits then do not hold.
-- **Budgets count agent calls the Concierge registers** with `invoke`. They are followed by
-  instruction, not enforced by a hook: an agent call that skips `invoke` is not counted.
-- **Reported tokens and durations** come from what an agent returns; they are recorded, not measured.
-- **Target durations** per mode are advisory and never stop a task.
-- **Project learning** (`learn add|list|mark`) and the `managing-skills` batch review were not run
-  live in a real project.
-- **Optional integrations** (OpenAI Observer, Codex, Penpot, security readiness) are designs only;
-  nothing in `docs/optional-integrations.md` is implemented or tested.
-- **Secret redaction** in Judge evidence uses patterns; a secret in an unusual format can get through.
-  Outbound review is still required before anything leaves the machine.
 
 ## Make the rules always-on in a project
 
@@ -459,5 +515,8 @@ configuration through its `managing-skills` process and rebuilt here as a plugin
 brought in from outside; reference files that learned from public sources name them, in our own
 words. Version 0.2.0 took architectural ideas (no text or code) from crypto-readiness-kit (MIT); the
 source, commit and what was and was not adopted are in
-[decision 0006](docs/decisions/0006-ideas-from-crypto-readiness-kit.md). The configuration's inbound
+[decision 0006](docs/decisions/0006-ideas-from-crypto-readiness-kit.md). Version 0.4.0's Penpot facts
+come from Penpot's public MCP documentation (help.penpot.app/mcp and the penpot/penpot repository's
+`mcp/README.md`), read as reference only and written in our own words; no text or code was copied and
+nothing was installed. The configuration's inbound
 records stay with that configuration; this plugin carries none.

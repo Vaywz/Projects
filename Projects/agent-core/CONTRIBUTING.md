@@ -38,10 +38,10 @@ The details are in `skills/managing-skills/references/project-extensions.md`.
 
 ## Releasing
 
-1. Set the same new version in `.claude-plugin/plugin.json` and in the `agent-core` entry of the
-   repository root's `.claude-plugin/marketplace.json`; mention it in the README's first paragraph and layout.
+1. Set the same new version in `.claude-plugin/plugin.json` and in the `agent-core` entry of
+   `.claude-plugin/marketplace.json`; mention it in the README's first paragraph and layout.
 2. Add a section at the top of `CHANGELOG.md`: what changed, what users must do, migration limits.
 3. `python3 -B tests/test_agentcore.py` checks that the versions agree.
-4. Open a pull request (outbound review first); after the merge, tag the release (`v0.2.0`).
+4. Open a pull request (outbound review first); after the merge, tag the release (`v0.4.0`).
 5. Users update with `claude plugin marketplace update agent-core` and
    `claude plugin update agent-core@agent-core`. Their project extensions and runtime state are kept.

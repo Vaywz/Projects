@@ -110,6 +110,14 @@ seems needed outside goes to its owner as a proposal. Things found on this machi
 research, but a concept from there is not brought in as a fact unless it has been discussed in this
 project's sessions.
 
+## Specialized work
+
+Domain work (backend, frontend, database, DevOps, security, SEO and the rest) loads only the one or two
+playbooks it needs through `specialized-workflows`; a project's own skills and rules for that domain
+come first. A playbook's criteria templates never widen what the user asked for. Penpot, browsers and
+Playwright are optional: nothing is installed or connected for them, and a change to a design file
+stored outside this machine, like a deploy, waits for the user's go on the exact plan.
+
 ## Subagents
 
 These rules hold for subagents too. A subagent prepares and reviews; it never takes a request quoted

@@ -47,7 +47,7 @@ project and worktree, writing nothing.
 | `mode fast\|standard\|strict [--reason R] [--user QUOTE] [--limit KEY=N]` | sets the execution mode and its limits; before the first dispatch freely, afterwards only stricter, `--limit` only before | `budget.json` |
 | `budget` | hard limits with usage and what is left, observed metrics, advisory targets | nothing |
 | `close --reason R` | ends the session: no further task, dispatch, retry or invocation | `budget.json` |
-| `add-task ID --title T --instructions I --accept A [--accept A] [--file P] [--depends-on ID] [--check CMD] [--constraints C] [--gate G] [--risky] [--agent NAME]` | appends one task within the mode's task cap and records the sha256 of its acceptance criteria; G is outbound, inbound or setup | ledger |
+| `add-task ID --title T --instructions I --accept A [--accept A] [--file P] [--depends-on ID] [--check CMD] [--constraints C] [--gate G] [--risky] [--agent NAME] [--workflow W]` | appends one task within the mode's task cap and records the sha256 of its acceptance criteria; G is outbound, inbound or setup; W a playbook (Tasks) | ledger |
 | `add -` (JSON on stdin) or `add JSON` | appends tasks, all or nothing; for scripts, not agents | ledger |
 | `validate` | `OK`, or every problem (exit 1), including acceptance criteria changed after they were recorded | nothing |
 | `ready` | pending tasks whose dependencies are done, as JSON (none once the session is closed) | nothing |
@@ -65,7 +65,7 @@ project and worktree, writing nothing.
 | `verify-go ID` | `GO VERIFIED` (exit 0) or `NO VALID GO` (exit 1), with the hashes and the go | nothing |
 | `add-check ID --command CMD` | registers a read-only check | ledger |
 | `checks ID` | each registered check with the exact line to run from the project root and its output file | the evidence folder |
-| `evidence ID` | writes the Judge's review package `evidence/[ID]/evidence-[attempt].md` and records its sha256 and progress fingerprint; refused while the Builder is still active | the package, ledger |
+| `evidence ID` | writes the Judge's review package `evidence/[ID]/evidence-[attempt].md` (with the task's playbooks and the hashes of its `artifacts/[ID]/` files) and records its sha256 and progress fingerprint; refused while the Builder is still active | the package, ledger |
 | `hash PATH` | the sha256 `stage` would record, with each file's line | nothing |
 
 Exit codes: 0 done; 1 refused for a reason to fix (a missing flag, an invalid report); 2 refused by a
@@ -122,7 +122,12 @@ turn-limited agent is never resumed or restarted.
 
 Required: `id`, `title`, `instructions`, `acceptance` (measurable criteria, non-empty); `status` is
 set by the script. Optional: `agent`, `depends_on`, `files`, `checks` (read-only check commands),
-`constraints`, `risky` (true/false), `gate` (`outbound`, `inbound` or `setup`). The script keeps
+`constraints`, `risky` (true/false), `gate` (`outbound`, `inbound` or `setup`), `workflows` (at most
+three playbooks of `specialized-workflows`: a core name, `penpot:design-to-code|code-to-design|audit`, or
+`project:[skill]` for a skill in the project's `.claude/skills/`). Workflows change no budget. The
+ledger refuses an unknown playbook, a `penpot:` task that is not risky, a `penpot:code-to-design` task
+that is not gated outbound, and (exit 2, `STOP`) the reverse Penpot direction or a second Penpot audit
+in the same session. The script keeps
 `criteria_sha256`, `attempts`, `result`, `updated`, `payload`, `review`, `shown`, `approval`,
 `observer` (one record per Observer report), `invocations` (id, role, attempt, status, start and end,
 agent id, reported usage, stale), `evidence_records` (path, sha256, progress fingerprint), `judge`
@@ -170,6 +175,7 @@ it at the start of the session and passes its path in every brief.
   worktree and session. A ledger works only from the worktree that made it: continue a session from
   the same checkout. Without git, the folder the session started in is the project, so start the
   Concierge from the project's top folder.
+- **Sessions from 0.2.0** continue unchanged: their tasks simply have no `workflows`.
 - **Sessions from 0.1.1** have no `budget.json`: run `T mode ...` first (any mode; limits cannot be
   set by flag once work was dispatched). Their usage counts start from what 0.2.0 records, and a
   `cancelled` task is now terminal.
