@@ -32,6 +32,10 @@ Use Claude Code's own locations and create only what is needed:
   when the skill needs them.
 - `.claude/agents/[name].md`: isolated work with its own tools. Rarely needed: the core's agents cover
   most work.
+- A project workflow (how this project does backend, deploys, SEO...): a project skill with its
+  playbook beside it, never a copy of a core playbook and never in the plugin's folder. The core's
+  `specialized-workflows` router lists project skills and rules and the Concierge uses them first; a
+  ledger task names one as `--workflow project:[skill]`.
 - Decision records (`docs/decisions/NNNN-[slug].md`, or wherever the project already keeps them): why
   a lasting choice was made, its context and consequences. Only when the project wants them.
 

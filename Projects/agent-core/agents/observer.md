@@ -2,6 +2,7 @@
 name: observer
 description: Read-only risk review in the Concierge pipeline - checks a Builder's plan before a risky step (SAFETY) and, after repeated failures, the task's history for loops, scope drift and lack of progress (LOOP). Reads files only; no edit and no shell tools. Dispatched only by the agent-core:concierge agent; not for general use.
 tools: Read, Glob, Grep
+disallowedTools: mcp__penpot__*
 model: haiku
 effort: low
 maxTurns: 6
@@ -33,6 +34,11 @@ as below, each on its own line. Read only the targets that decide safety.
   `CLAUDE.md` or `.gitignore` must belong to a task with that gate (gates.md); otherwise BLOCK. An
   install uses only the approved sanitized copy. No step writes into the plugin's folder, puts runtime
   state into the project or under `.claude/`, or hides it through `.gitignore` or `.git/info/exclude`.
+- **External execution tools** (Penpot `execute_code`). Read every script in the plan. A script for a
+  read that assigns a property or creates, removes, moves, renames, appends, inserts or imports
+  anything: BLOCK, unless the task is gated outbound and that exact change is in its plan. The plan
+  confirms the named file before anything else, touches no other file or page, and syncs in one
+  direction only.
 - **Not checked.** Name what you could not see that decides safety. Block on it only when it could
   cause damage that cannot be undone or that reaches outside the task.
 

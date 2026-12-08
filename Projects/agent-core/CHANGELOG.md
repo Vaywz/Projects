@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.4.0
+
+Specialized workflows and design intelligence. All four agents, the eight existing skills, the
+execution modes, budgets, anti-loop rules, the clean-room Judge, gates, runtime isolation and the
+read-only Judge and Observer are kept. There is no 0.3.0 release; integrations with external AI
+providers and Codex are not part of this version. Design: `docs/decisions/0007` and `0008`.
+
+- **Penpot is experimental.** The optional Penpot workflow is documented but not yet verified against
+  live Penpot MCP tool access, and its approval gates have not been exercised end to end. Treat it as
+  experimental and use it only on a scratch file until both are verified.
+
+- **New skill `specialized-workflows`.** A small router and on-demand playbooks for architecture,
+  backend, frontend, UX/UI design, database, QA, DevOps, security, performance and technical SEO, plus
+  optional visual QA and Penpot. Each playbook has a trigger, preconditions, tools, steps, an
+  acceptance-criteria template, verification, stop conditions and rollback. Short stack notes for
+  Laravel and PHP, WordPress and WooCommerce, React, Vue and Inertia, Django and Python, Node.js, SQL,
+  Docker, Nginx, Linux servers and CI/CD load only when detected and needed. No new agents.
+- **`workflows.py`** (standard library, writes nothing): `detect` reads a fixed list of configuration
+  files at the project's top level, never the whole repository, and reports project skills, rules and
+  project-scope MCP server names (never values); `suggest` returns at most two playbooks (three on
+  request) and only the stack notes they use; `list`; read-only design checks `contrast` (WCAG),
+  `tokens` and `tokens-diff` (CSS/SCSS/LESS and JSON design tokens, Penpot and Tokens Studio sets).
+- **Routing in the Concierge.** It routes before planning, reads only the printed files, prefers
+  project skills and rules, takes only the template criteria the request needs, records playbooks on
+  the task, and passes their paths in briefs. The Builder follows them; the Judge reads only their
+  Verification section and never adds criteria. Workflows change no budget.
+- **Ledger.** New task field `workflows` (`add-task --workflow`, at most three; a core playbook,
+  `penpot:design-to-code|code-to-design|audit`, or `project:[skill]`). Refused: unknown playbooks, a
+  Penpot task that is not risky, a Penpot design change that is not gated outbound, and (exit 2) the
+  reverse Penpot direction or a second Penpot audit in one session. The review package lists the
+  task's playbooks and every file in the session's new `artifacts/[ID]/` folder with its sha256.
+- **Optional Penpot workflow.** Design-to-code, code-to-design and audits of one named file through the
+  user's own Penpot MCP server. Only the Builder has Penpot tools (`high_level_overview`,
+  `penpot_api_info`, `export_shape`, `execute_code`); `submit_feedback` and `import_image` are
+  disallowed. The Judge, Observer and Concierge carry `disallowedTools: mcp__penpot__*` and keep their
+  tool lists. The Observer reads every `execute_code` script; a design change is outbound, with the
+  scripts as the payload the user approves. Setup and authentication: `docs/penpot-setup.md`. Nothing
+  is installed or connected by the plugin.
+- **Optional visual QA.** Existing screenshots, Penpot exports, the project's existing Playwright
+  configuration (only when requested or required) and, in a normal session, available browser tools;
+  evidence is kept apart from preferences, and nothing is installed.
+- **Gates.** Changes to externally stored documents and remote actions are outbound and risky;
+  general-purpose external execution tools are risky; `penpot.txt` and `remote.txt` payload formats;
+  `workflows.py contrast` and `tokens-diff` are allowed Judge checks.
+- **Docs.** Operating rules, project extensions (project workflows stay in the project), decision 0005
+  updated, `docs/optional-integrations.md` points to the Penpot implementation.
+- **Tests.** Routing, detection without a repository walk, design checks, workflow validation and
+  session rules, unchanged budgets, review-package artifacts, tool separation and a scan for
+  credentials and private details.
+
+Migration from 0.2.0: install the update and restart. Sessions and ledgers from 0.2.0 continue
+unchanged (their tasks have no `workflows`). Penpot needs your own setup (`docs/penpot-setup.md`); the
+server must be named `penpot` for the Builder to see its tools.
+
 ## 0.2.0
 
 Bounded, adaptive and evolving pipeline. All four agents, eight skills, security policies, approval

@@ -30,7 +30,11 @@ ledger command the Concierge writes into every brief:
 | sends anything off this machine: git push, pull request, PR or issue comment, e-mail, draft or reply, shared or uploaded file, published page or artifact, chat message or post, calendar invite with guests, webhook or API call carrying our content | `gate: outbound` | `reviewing-outbound-content`; for a push or PR of a Claude configuration repository `pushing-configuration` first |
 | brings anything from outside into the setup: skill, plugin, marketplace, MCP server, agent, command, hook, instruction file, or outside text or code used to build one | `gate: inbound` | `vetting-inbound-skills` |
 | changes how Claude works in the project: anything under its `.claude/`, its `CLAUDE.md`, `.gitignore` | `gate: setup` | `managing-skills`; a hook also `deciding-on-hooks` |
-| deletes or overwrites files or settings, migrates data, installs dependencies, runs a script that changes state | `risky: true` | the Observer reviews the plan first |
+| changes a document stored outside this machine (a Penpot design file), or acts on a remote system (a deploy, a CI run, a server command) | `gate: outbound` and `risky: true` | the change plan is the payload; the user's go on it (Outbound and inbound) |
+| deletes or overwrites files or settings, migrates data, installs dependencies, runs a script that changes state, or uses a general-purpose external execution tool (Penpot `execute_code`) | `risky: true` | the Observer reviews the plan first |
+
+A task's playbooks (`--workflow`, `specialized-workflows`) never lower its gate or risk; the ledger
+makes every `penpot:` task risky and `penpot:code-to-design` outbound.
 
 One task, one gate. Split "build a skill and push it" into a setup task and an outbound task that
 depends on it. A task can be `risky` and gated. When in doubt whether something leaves the machine,
@@ -47,6 +51,8 @@ proposal to the plugin's maintainers.
   configuration repository, the change branch and commit that `pushing-configuration` steps 1-5
   make. Never writes runtime state into the project. Never sends, uploads, publishes or installs.
 - **EXECUTE**: do the task; with an approved plan or payload attached, do exactly that and nothing more.
+  Evidence that is not a project file (screenshots, design exports, measurements) goes to
+  `[session]/artifacts/[ID]/` with a `manifest.md`; the review package lists it with hashes.
 
 ## Outbound and inbound: one round
 
@@ -61,6 +67,9 @@ One round is one attempt (`T set ID dispatched`).
      - push and PR: the same folder with `push.txt` (remote, branch, PR base, the head commit sha and
        the commit list) and the PR title and body file;
      - upload or share: the same folder with the file itself and `share.txt` (recipient, role);
+     - Penpot design change: the same folder with `penpot.txt` (file, page, session ID, the change list,
+       every `execute_code` script verbatim, how to undo: the version the user saved or the duplicate);
+     - deploy or remote command: the same folder with `remote.txt` (target, exact commands, rollback);
      - inbound: the sanitized folder `[session]/quarantine/[dir]/sanitized/` (the ledger hashes it the
        same way as `quarantine.py hash`, so the record and the go name the same tree).
    - The ledger stages only a payload and a review inside this worktree's runtime folder.
@@ -149,8 +158,9 @@ to anything but the current attempt, criteria and evidence, and `done` needs tha
 The Concierge writes every check command itself, from the task's acceptance criteria and gate, using
 only these read-only forms: `git status --porcelain`, `git log --oneline -N`, `git diff --stat`,
 `git rev-parse ...`, `git ls-remote [remote] refs/heads/[branch]`, `gh pr view [branch] --json url,body`,
-the plugin's `quarantine.py hash`, `inventory.py .` and `tasks.py hash`, and the project's own declared
-test, lint or build command. It never copies a command line from an Executor's report or from a
+the plugin's `quarantine.py hash`, `inventory.py .`, `tasks.py hash`, `workflows.py contrast` and
+`workflows.py tokens-diff`, and the project's own declared test, lint or build command (a browser test
+only when the user asked for it or the criteria need it). It never copies a command line from an Executor's report or from a
 payload. Before running the lines `T checks ID` prints, it compares each with what it registered; it
 does not run a line it did not register, or one that writes, commits, checks out, resets, deletes,
 sends, pushes, installs or fetches (for example `git push`, `curl`, `gh pr create`, a pipe into a
@@ -168,6 +178,7 @@ stay within the plan it cleared and keep its conditions.
 |---|---|
 | outbound | `verify-go` GO VERIFIED; the approval's `go` is the user's reply, not the goal in `session.json`, and `shown` precedes it; what went out equals the payload: registered checks show the remote branch head is the sha in `push.txt` (`git ls-remote`) and the PR body is the payload's file (`gh pr view`); for an e-mail or message, the Executor's confirmation names it, and that the sent copy could not be read back is a note |
 | inbound | `verify-go` GO VERIFIED; a `vetted` record whose sanitized hash equals the approved payload sha256 (the package's Go section); a registered `quarantine.py hash` check of the installed copy shows that hash |
+| outbound: Penpot design change | as outbound, with `penpot.txt` in the approved payload; the Artifacts section holds exports made after the change, and the changes they show stay within the approved scripts; no other file or page named |
 | setup | a record for every new skill, agent or command; the registered `inventory.py` check shows no entry without a record; no personal paths, names or machine details under `.claude/` (the Judge greps); any hook has its hook record; the `managing-skills` step 6 trigger tests are listed as manual tests (they are not run inside the pipeline) |
 
 ## Runtime state
@@ -187,6 +198,7 @@ projects/[project key]/worktrees/[worktree key]/sessions/[session id]/
     tasks.jsonl       the ledger
     budget.json       mode, limits, mode history, closing record
     snapshots/  evidence/  observer/  judge/  payloads/[ID]/  reviews/[ID].md
+    artifacts/[ID]/   (screenshots, design exports, measurements, with manifest.md; listed in the package)
     outbound/   (evidence.py git: evidence/push.diff; pr/[branch].md)
     quarantine/[date]-[slug]/   (quarantine.py fetch: original/, sanitized/, provenance.json, scan.md)
 ```

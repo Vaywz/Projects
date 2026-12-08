@@ -1,0 +1,52 @@
+---
+name: qa
+title: QA and verification
+summary: tests, regression coverage and verification of behaviour with the project's own test tools
+triggers: qa, test, tests, unit test, integration test, feature test, e2e, end-to-end, regression, test coverage, coverage, flaky, failing test, pytest, phpunit, pest, jest, vitest, playwright, cypress, verify behaviour, verify behavior
+stacks: php-laravel, django, node, react, vue-inertia
+min_mode: standard
+---
+
+# QA and verification
+
+Use only the criteria the user's request needs. This playbook never adds scope.
+
+## Trigger
+Writing or fixing tests, reproducing a bug, or verifying behaviour.
+
+## Preconditions
+- The project has a test framework and a declared test command. If it has none, adding one is a
+  proposal to the user, not part of this task.
+- Browser tests run only when the user asked or the approved task needs them, with the project's
+  existing configuration. Never install browsers or test runners.
+
+## Tools
+Read, Grep, Edit; the project's declared test command, limited to the affected tests.
+
+## Steps
+1. Read the code under test and the nearest existing tests; copy their structure and fixtures.
+2. A bug fix gets a regression test that uses the bug's input and names it.
+3. Cover the stated behaviour: one expected case, one refused or invalid case, and the edge the
+   request names.
+4. No sleeps or timing guesses, no real network or third-party services; use the project's fakes.
+5. Run only the affected tests; the full suite only when the task's criteria ask for it.
+
+## Acceptance criteria (template)
+- [test file] covers [behaviour]: expected case, invalid case, [edge].
+- A regression test reproduces [bug] with [input] and passes after the fix.
+- Tests use the existing framework and fixtures; no new test dependency.
+- No sleeps, real network calls or order dependence in the new tests.
+- The project's test command for [scope] exits 0.
+
+## Verification
+- Registered checks: the project's declared test command for [scope]; `git diff --stat`.
+- The Judge reads the tests: that they assert the behaviour (not only that code runs) and that
+  nothing is skipped or marked expected-to-fail to make them pass.
+
+## Stop conditions
+- No test framework: report and propose; do not install one.
+- A test is flaky twice with no code change: stop and report the evidence; do not retry it into
+  passing.
+
+## Rollback
+Tests are files; revert them. Nothing installed.

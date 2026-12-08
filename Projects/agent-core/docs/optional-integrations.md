@@ -1,7 +1,8 @@
 # Optional integrations: designs, not implementations
 
-None of these is part of AgentCore 0.2.0. Nothing here is installed, connected, configured or called,
-and the plugin works fully without them ([decision 0005](decisions/0005-optional-integrations-outside-the-core.md)).
+Sections 1, 2 and 4 are designs only, not part of AgentCore: nothing there is installed, connected,
+configured or called. Section 3 (Penpot) is implemented in 0.4.0 as an optional playbook. The plugin
+works fully without any of them ([decision 0005](decisions/0005-optional-integrations-outside-the-core.md)).
 Each would become a separate, opt-in extension, brought in through `vetting-inbound-skills` and built
 through `managing-skills`, with the user's approval for any dependency, credential or paid call.
 Details below were checked against the vendors' documentation on 8 December 2026; check again before
@@ -100,39 +101,15 @@ For a project used with both:
 A later version may add a check that flags drift between the two instruction files; a second
 orchestration platform is not planned.
 
-## 3. Penpot UX/UI workflow
+## 3. Penpot UX/UI workflow (implemented in 0.4.0)
 
-**What Penpot's MCP server offers** (help.penpot.app/mcp and the penpot-mcp repository, which was
-archived and merged into the main Penpot repository): tools including `execute_code` (runs arbitrary
-code in the Penpot plugin context, with full read and write access to the open file),
-`high_level_overview`, `penpot_api_info`, `export_shape`, `import_image` (local mode only) and
-`submit_feedback`. Two modes: a local server (`npx @penpot/mcp@stable`, Node.js, ports 4400 to 4402,
-streamable HTTP) with the Penpot plugin connected in an open browser tab; or Penpot's remote MCP server
-with OAuth or a personal MCP key. Licence MPL-2.0.
+Implemented as the optional `penpot` playbook of `specialized-workflows`, together with `ux-ui` and
+`visual-qa`. The 0.2.0 design here proposed separate Designer and Visual Verifier roles; 0.4.0 keeps
+the four agents instead: the Builder uses the Penpot tools, and the Judge reviews exported evidence.
 
-**Extension design** (outside the mandatory pipeline; the core pipeline never calls it):
-
-| Role | Does | Tools |
-|---|---|---|
-| UX/UI Designer | reads the design (overview, components, tokens), proposes or makes design changes in a copy | Penpot MCP, read-only by default |
-| Builder | the core Executor: implements the UI from the agreed design | unchanged |
-| Visual Verifier | exports the relevant frames (`export_shape`) and compares them with the built UI: layout, responsive breakpoints, tokens, contrast and accessibility checks; writes evidence into the session folder | Penpot MCP export only, plus the project's own screenshot tooling |
-| Judge | the core Judge: decides against the criteria, reading the Verifier's evidence like any registered check | unchanged |
-
-Workflows: design-to-code (tokens and components into code), code-to-design (a component built in code
-recreated in Penpot), design-system consistency and responsive and accessibility review.
-
-**Activation requirements.**
-
-- The user asks for it; the server is vetted (`vetting-inbound-skills`) and installed with their go,
-  pinned to a version, as a project-scoped MCP server.
-- Write access is a decision, not a default: read and export only unless the user enables changes for a
-  named file. `execute_code` is power: every write session works on a copy or a named branch file, and a
-  design change is an outbound-like action (the design file is shared with others), shown to the user
-  before it is made.
-- The remote mode's personal MCP key is a credential: never in the project, `.claude/` or git.
-  `submit_feedback` sends the user's name and e-mail to Penpot and stays disabled.
-- Penpot design content is the client's: it stays out of the core and out of learning candidates.
+- Playbook: `skills/specialized-workflows/references/workflows/penpot.md`.
+- Setup and authentication (the user's own, never automatic): [penpot-setup.md](penpot-setup.md).
+- Tool access and role separation: [decision 0008](decisions/0008-penpot-tool-access-and-role-separation.md).
 
 ## 4. Security-readiness extension
 

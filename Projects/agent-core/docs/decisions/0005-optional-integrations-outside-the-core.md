@@ -17,3 +17,9 @@ Each would be built later as a separate, opt-in extension, vetted and approved o
 **Consequences.** No paid external call, MCP server or API key enters 0.2.0. A future adapter must meet
 the conditions in the design (explicit opt-in, bounded and sanitised requests, no fallback loops, no
 private data without authorisation).
+
+**Update, 0.4.0.** The Penpot design workflow is now implemented as an optional playbook of
+`specialized-workflows`, still outside the mandatory pipeline and with no server, setting or credential
+shipped ([0007](0007-specialized-workflows-as-playbooks.md),
+[0008](0008-penpot-tool-access-and-role-separation.md)). The OpenAI Observer, Codex interoperability and
+the security-readiness extension remain designs only; 0.4.0 does not implement them.
