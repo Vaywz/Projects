@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""List what Claude Code can see from this project: skills, agents, instruction files, hooks, records.
+"""List what Claude Code can see from this project: skills, agents, rules, instruction files, hooks, records.
 
 Facts only. It never decides whether two skills conflict; the agent reads the skills and judges.
 Usage: python3 -I -B <skill dir>/scripts/inventory.py [project_dir]
@@ -78,7 +78,7 @@ def agents_in(root):
             "name": fm.get("name") or md.stem,
             "tools": fm.get("tools") or "all tools (tools omitted)",
             "power": {k: fm[k] for k in ("disallowedTools", "permissionMode", "hooks", "mcpServers", "skills",
-                                          "isolation", "model", "memory") if k in fm},
+                                          "isolation", "model", "effort", "maxTurns", "memory") if k in fm},
             "broken": fm.get("_broken"),
         })
     return out
@@ -211,6 +211,22 @@ def main():
         if c.is_file() and c not in seen:
             seen.add(c)
             print("   " + str(c))
+
+    print("\n== Rules (.claude/rules/; paths = loaded only for matching files)")
+    rules_dir = project / ".claude" / "rules"
+    rule_files = sorted(rules_dir.rglob("*.md")) if rules_dir.is_dir() else []
+    for r in rule_files:
+        fm = frontmatter(r)
+        print("   %s%s" % (r.relative_to(project).as_posix(), ("  [paths: %s]" % fm["paths"]) if fm.get("paths") else ""))
+    if not rule_files:
+        print("   none")
+    codex = project / ".agents" / "skills"
+    if codex.is_dir():
+        names = [s["name"] for s in skills_in(codex)]
+        print("   Codex skills (.agents/skills/, not read by Claude Code): " + (", ".join(names) or "none"))
+        dup = sorted(set(names) & {s["name"] for s in all_skills if s["level"] == "project"})
+        if dup:
+            print("   same skill in .claude/skills/ and .agents/skills/: " + ", ".join(dup))
 
     print("\n== Hooks and settings")
     for sp in (home / ".claude" / "settings.json", project / ".claude" / "settings.json",
