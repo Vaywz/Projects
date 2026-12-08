@@ -1,0 +1,13 @@
+{
+  "name": "agent-core",
+  "owner": { "name": "HITEXIS" },
+  "metadata": { "description": "Claude Code plugin marketplace for AgentCore." },
+  "plugins": [
+    {
+      "name": "agent-core",
+      "source": "./Projects/agent-core",
+      "version": "0.1.1",
+      "description": "AgentCore: outbound review, inbound vetting, skill and hook governance, configuration pushes and the opt-in Concierge pipeline for any project."
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "agent-core",
+  "version": "0.1.1",
+  "description": "AgentCore by HITEXIS for any project: outbound review and the user's go, inbound vetting, skill and hook governance, pull-request pushes for Claude configuration repositories, and the opt-in Concierge pipeline (concierge, executor, judge, observer).",
+  "author": { "name": "HITEXIS" },
+  "keywords": ["agentcore", "governance", "outbound-review", "vetting", "skills", "concierge"]
+}

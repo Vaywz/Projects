@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""The AgentCore runtime directory: where the plugin keeps runtime state, outside every working repository.
+
+Runtime state (Concierge ledgers, snapshots, evidence, Observer verdicts, payloads and reviews, outbound
+evidence, quarantined downloads) and the user's own local_env.md live in one user-level folder, never in
+a project, never under a .claude folder and never in the plugin's folder. Working projects need no
+.gitignore or .git/info/exclude entry for it.
+
+Runtime root (first that applies):
+  AGENTCORE_RUNTIME_DIR          an absolute path, if set
+  Windows                        %LOCALAPPDATA%\\AgentCore
+  macOS, Linux and other POSIX   ${XDG_STATE_HOME:-~/.local/state}/AgentCore
+
+Earlier runtime state: before the plugin was renamed AgentCore (agent-core) it was hitexis-hive-mind,
+whose runtime root was %LOCALAPPDATA%\\HITEXIS\\hive-mind on Windows,
+${XDG_STATE_HOME:-~/.local/state}/hitexis/hive-mind elsewhere, or an absolute HITEXIS_RUNTIME_DIR.
+This module never creates, writes, moves or deletes that folder. `where` lists it under
+legacy_runtime_roots and a new session mentions it once on stderr; to keep working with that state in
+place, set AGENTCORE_RUNTIME_DIR to it.
+
+Layout:
+  <root>/projects/<project-key>/project.json             the canonical project path
+  <root>/projects/<project-key>/local_env.md             this user's personal and machine notes (optional)
+  <root>/projects/<project-key>/worktrees/<worktree-key>/worktree.json
+  <root>/projects/<project-key>/worktrees/<worktree-key>/sessions/<session-id>/session.json ...
+
+A project is a git repository, identified by its common git directory (shared by all its worktrees),
+or a folder without git. A worktree is the checkout the session runs in. Keys are a readable name plus
+a sha256 prefix of the canonical path. Session ids are <date>-<time>-<8 random hex digits>.
+
+  python3 -I -B <plugin>/lib/agentcore_runtime.py where          JSON: root, project, worktree, local_env,
+                                                                legacy_runtime_roots
+  python3 -I -B <plugin>/lib/agentcore_runtime.py new-session --kind outbound|inbound
+                                                                makes a session folder; prints its path
+Run from the project (any folder inside it). Standard library only.
+"""
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]  # <plugin>/lib/agentcore_runtime.py
+ENV_ROOT = "AGENTCORE_RUNTIME_DIR"
+# The plugin's earlier name (hitexis-hive-mind): its runtime root is only ever reported, never written.
+LEGACY_ENV_ROOT = "HITEXIS_RUNTIME_DIR"
+SESSION_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}$")
+KINDS = ("concierge", "outbound", "inbound")
+
+
+class PlaceError(Exception):
+    """A path that runtime state must not use."""
+
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def plugin_version():
+    try:
+        return json.loads((PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError):
+        return None
+
+
+# ---------- the runtime root ----------
+
+def _state_base():
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local"))
+    return Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state"))
+
+
+def default_root():
+    return _state_base() / "AgentCore"
+
+
+def legacy_roots(current=None):
+    """Existing runtime folders of the plugin's earlier name, other than the current root. Read-only:
+    reported so that their state stays in sight; never created, written, moved or deleted."""
+    candidates = []
+    raw = os.environ.get(LEGACY_ENV_ROOT, "").strip()
+    if raw:
+        candidates.append(Path(raw).expanduser())
+    legacy = ("HITEXIS", "hive-mind") if os.name == "nt" else ("hitexis", "hive-mind")
+    candidates.append(_state_base().joinpath(*legacy))
+    found = []
+    for c in candidates:
+        try:
+            if not c.is_absolute() or not c.is_dir():
+                continue
+            c = c.resolve()
+        except OSError:
+            continue
+        if c != current and c not in found:
+            found.append(c)
+    return found
+
+
+_LEGACY_NOTED = []
+
+
+def note_legacy(root):
+    """One line on stderr, once per process, when earlier runtime state exists beside the current root."""
+    if _LEGACY_NOTED:
+        return
+    _LEGACY_NOTED.append(True)
+    for old in legacy_roots(root):
+        print("note: runtime state from the plugin's earlier name (hitexis-hive-mind) is in %s and is left "
+              "untouched; to keep using it, set %s to that folder (README: 'Upgrading from "
+              "hitexis-hive-mind')" % (old.as_posix(), ENV_ROOT), file=sys.stderr)
+
+
+def runtime_root():
+    raw = os.environ.get(ENV_ROOT, "").strip()
+    root = Path(raw).expanduser() if raw else default_root()
+    if not root.is_absolute():
+        raise PlaceError("REFUSED: %s must be an absolute path (it is %r)" % (ENV_ROOT, raw))
+    root = root.resolve()
+    if ".claude" in root.parts:
+        raise PlaceError("REFUSED: the AgentCore runtime directory %s is under a .claude folder; set %s elsewhere"
+                         % (root.as_posix(), ENV_ROOT))
+    if root == PLUGIN_ROOT or PLUGIN_ROOT in root.parents:
+        raise PlaceError("REFUSED: the AgentCore runtime directory %s is inside the plugin's folder; set %s elsewhere"
+                         % (root.as_posix(), ENV_ROOT))
+    return root
+
+
+# ---------- project and worktree identity ----------
+
+def _git(cwd, *args):
+    try:
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(cwd)] + list(args),
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout.decode("utf-8", "replace").strip() or None
+
+
+def _from_dotgit(start):
+    """Without a git command: the nearest folder upwards holding .git (a folder, or a worktree's file)."""
+    for d in [start] + list(start.parents):
+        dotgit = d / ".git"
+        if dotgit.is_dir():
+            return d, dotgit
+        if dotgit.is_file():
+            try:
+                line = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return d, dotgit
+            gitdir = Path(line[len("gitdir:"):].strip()) if line.startswith("gitdir:") else dotgit
+            gitdir = gitdir if gitdir.is_absolute() else (d / gitdir)
+            common = gitdir
+            try:
+                c = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+                common = Path(c) if Path(c).is_absolute() else gitdir / c
+            except OSError:
+                pass
+            return d, common
+    return None, None
+
+
+def canonical(path):
+    """The comparable form of a path: resolved, forward slashes; case-folded on Windows."""
+    text = Path(path).resolve().as_posix()
+    return text.casefold() if os.name == "nt" else text
+
+
+def _key(name, path):
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")[:40] or "root"
+    return "%s-%s" % (slug, hashlib.sha256(canonical(path).encode("utf-8")).hexdigest()[:16])
+
+
+_IDENTITY = {}
+
+
+def identity(cwd=None):
+    """Where this session runs: the project (repository or folder), the worktree, and their keys."""
+    here = Path(cwd or os.getcwd()).resolve()
+    if here in _IDENTITY:
+        return _IDENTITY[here]
+    top = _git(here, "rev-parse", "--show-toplevel")
+    common = _git(here, "rev-parse", "--git-common-dir") if top else None
+    if top and common:
+        worktree = Path(top).resolve()
+        common = Path(common)
+        common = (common if common.is_absolute() else here / common).resolve()
+        kind = "git"
+    else:
+        found, dotgit = _from_dotgit(here)
+        if found is not None:
+            worktree, common, kind = found.resolve(), Path(dotgit).resolve(), "git"
+        else:
+            worktree, common, kind = here, None, "folder"
+    if kind == "git":
+        # The canonical project path: the main checkout (the folder holding .git), or a bare repository itself.
+        project = common.parent if common.name == ".git" else common
+        name = project.name[:-4] if project.name.endswith(".git") else project.name
+    else:
+        project, name = worktree, worktree.name
+    root = runtime_root()
+    pkey = _key(name, project)
+    wkey = _key(worktree.name, worktree)
+    info = {
+        "runtime_root": root,
+        "kind": kind,
+        "project_path": project,
+        "project_key": pkey,
+        "project_dir": root / "projects" / pkey,
+        "worktree_path": worktree,
+        "worktree_key": wkey,
+        "worktree_dir": root / "projects" / pkey / "worktrees" / wkey,
+    }
+    for label in ("project_path", "worktree_path"):
+        p = info[label]
+        if root == p or p in root.parents:
+            raise PlaceError("REFUSED: the AgentCore runtime directory %s is inside the working folder %s; set %s "
+                             "to a folder outside every project" % (root.as_posix(), p.as_posix(), ENV_ROOT))
+    _IDENTITY[here] = info
+    return info
+
+
+def worktree_dir(cwd=None):
+    return identity(cwd)["worktree_dir"]
+
+
+def sessions_dir(cwd=None):
+    return worktree_dir(cwd) / "sessions"
+
+
+def local_env_path(cwd=None):
+    return identity(cwd)["project_dir"] / "local_env.md"
+
+
+# ---------- places and folders ----------
+
+def check_state_place(folder, cwd=None):
+    """Runtime state is written only inside this worktree's runtime folder: never in a working repository,
+    never under a .claude folder, never in the plugin's folder."""
+    folder = Path(folder).resolve()
+    info = identity(cwd)
+    wdir = info["worktree_dir"]
+    if ".claude" in folder.parts or folder == PLUGIN_ROOT or PLUGIN_ROOT in folder.parents:
+        raise PlaceError("REFUSED: runtime state would be written to %s, inside the plugin's folder or under a "
+                         ".claude folder" % folder.as_posix())
+    if folder != wdir and wdir not in folder.parents:
+        raise PlaceError("REFUSED: runtime state would be written to %s, outside this worktree's AgentCore runtime "
+                         "folder %s (a working repository, another project or another worktree)"
+                         % (folder.as_posix(), wdir.as_posix()))
+    return folder
+
+
+def _mkdir_private(path):
+    """Create the folder and its missing parents; on POSIX, new folders are private to the user (0700)."""
+    path = Path(path)
+    missing = []
+    p = path
+    while not p.exists():
+        missing.append(p)
+        if p.parent == p:
+            break
+        p = p.parent
+    for d in reversed(missing):
+        try:
+            d.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    return path
+
+
+def write_json_once(path, data):
+    """Write a JSON file atomically unless it exists (identity records never change)."""
+    path = Path(path)
+    if path.exists():
+        return
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    try:
+        os.replace(tmp, path) if not path.exists() else os.unlink(tmp)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def ensure_dir(folder, cwd=None):
+    """Create a folder inside this worktree's runtime folder, writing the identity records on first use."""
+    folder = check_state_place(folder, cwd)
+    info = identity(cwd)
+    _mkdir_private(info["worktree_dir"])
+    write_json_once(info["project_dir"] / "project.json", {
+        "project_key": info["project_key"], "project_path": info["project_path"].as_posix(),
+        "kind": info["kind"], "first_seen": now()})
+    write_json_once(info["worktree_dir"] / "worktree.json", {
+        "worktree_key": info["worktree_key"], "worktree_path": info["worktree_path"].as_posix(),
+        "project_key": info["project_key"], "first_seen": now()})
+    _mkdir_private(folder)
+    return folder
+
+
+# ---------- sessions ----------
+
+def new_session_id():
+    return dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(4)
+
+
+def new_session(kind, extra=None, cwd=None):
+    """Make a unique session folder for this worktree with its session.json; return the folder."""
+    if kind not in KINDS:
+        raise ValueError("kind must be one of %s" % (KINDS,))
+    info = identity(cwd)
+    for _ in range(20):
+        sid = new_session_id()
+        d = sessions_dir(cwd) / sid
+        if not d.exists():
+            break
+    else:
+        raise PlaceError("could not make a unique session id")
+    ensure_dir(d, cwd)
+    note_legacy(info["runtime_root"])
+    meta = {"session": sid, "kind": kind, "created": now(), "plugin_version": plugin_version(),
+            "project_path": info["project_path"].as_posix(), "project_key": info["project_key"],
+            "worktree_path": info["worktree_path"].as_posix(), "worktree_key": info["worktree_key"]}
+    meta.update(extra or {})
+    (d / "session.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return d
+
+
+def session_folder(ref, cwd=None):
+    """An existing session of this worktree, from its id, its folder or a file in it; refuses any other."""
+    ref = str(ref).strip()
+    base = sessions_dir(cwd).resolve()
+    p = base / ref if SESSION_ID.match(ref) else Path(ref).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    p = p.resolve()
+    if p.is_file():
+        p = p.parent
+    if p.parent != base or not SESSION_ID.match(p.name):
+        raise PlaceError("REFUSED: %s is not a session of this worktree (sessions live in %s); start from the "
+                         "project the session belongs to" % (p.as_posix(), base.as_posix()))
+    if not (p / "session.json").is_file():
+        raise PlaceError("no session at %s" % p.as_posix())
+    return p
+
+
+def session_or_new(ref, kind, cwd=None):
+    """The named session of this worktree, or a new one of this kind when none is named."""
+    return session_folder(ref, cwd) if ref else new_session(kind, cwd=cwd)
+
+
+# ---------- command line ----------
+
+def _jsonable(info):
+    return {k: (v.as_posix() if isinstance(v, Path) else v) for k, v in info.items()}
+
+
+def main(argv=None):
+    import argparse
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("where", help="print the runtime locations for this project and worktree (writes nothing)")
+    ns = sp.add_parser("new-session", help="make a session folder for outbound or inbound work; print its path")
+    ns.add_argument("--kind", choices=("outbound", "inbound"), required=True)
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "where":
+            info = _jsonable(identity())
+            info["sessions_dir"] = sessions_dir().as_posix()
+            info["local_env"] = local_env_path().as_posix()
+            info["plugin_version"] = plugin_version()
+            info["legacy_runtime_roots"] = [p.as_posix() for p in legacy_roots(identity()["runtime_root"])]
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return 0
+        print(new_session(a.kind).as_posix())
+        return 0
+    except PlaceError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,5 @@
+# Keep the repository byte-identical on Windows, macOS and Linux: text is stored and checked out with
+# LF endings, so Python scripts, skills and manifests behave the same everywhere.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
