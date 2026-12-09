@@ -52,7 +52,9 @@ proposal to the plugin's maintainers.
   make. Never writes runtime state into the project. Never sends, uploads, publishes or installs.
 - **EXECUTE**: do the task; with an approved plan or payload attached, do exactly that and nothing more.
   Evidence that is not a project file (screenshots, design exports, measurements) goes to
-  `[session]/artifacts/[ID]/` with a `manifest.md`; the review package lists it with hashes.
+  `[session]/artifacts/[ID]/` with a `manifest.md`; the review package lists it with hashes. A task
+  with a verification profile other than `none` also gets the Builder's verification record
+  `verification-[attempt].md` there ([quality.md](quality.md)).
 
 ## Outbound and inbound: one round
 
@@ -144,15 +146,19 @@ and sha256 of the review package `T evidence ID` wrote, the path of this file an
 The package holds the user's request verbatim, the task's instructions, the acceptance criteria
 `C1..Cn` and their hash, the go verification, this attempt's Observer verdicts, the files the ledger saw
 change since dispatch, git facts and each registered check's output (secrets redacted) with its exit
-code. It leaves out the Builder's own account of the work and any earlier verdict, and the Judge does
-not read the ledger, earlier verdicts or earlier evidence. It reads the changed files, the cleared plan,
+code, and the user's later statements and the Builder-produced verification record, each labelled by
+source. It leaves out the Builder's own account of the work and any earlier verdict, and the Judge does
+not read the ledger, earlier verdicts or earlier evidence. The Builder's recorded report is stage 2
+material: read only for a specific concern after every criterion was assessed, and named on a
+`STAGE2:` line ([quality.md](quality.md), "Two-stage review"). It reads the changed files, the cleared plan,
 the payload and review and the records itself. What neither shows is NOT CHECKED, or BLOCKED when it is
 critical to an acceptance criterion or to the gate. The Judge never runs a check; it may name one on a
 `REQUEST:` line, which the Concierge registers and runs if it is read-only, then writes new evidence for
 a new Judge, within the verification budget.
 
-The verdict ends with `BINDING: task=... attempt=... criteria=... evidence=...` and
-`VERDICT: APPROVED|REJECTED`, with one `C` line per criterion; `T record-judge ID` refuses a verdict bound
+The verdict ends with `BINDING: task=... attempt=... criteria=... evidence=... revision=...` and
+`VERDICT: APPROVED|REJECTED`, with one `C` line per criterion and one `FINDING:` line per finding
+([quality.md](quality.md), "Structured findings"); `T record-judge ID` refuses a verdict bound
 to anything but the current attempt, criteria and evidence, and `done` needs that recorded APPROVED.
 
 The Concierge writes every check command itself, from the task's acceptance criteria and gate, using
@@ -199,10 +205,12 @@ projects/[project key]/core-proposals/               generalised drafts for the 
 projects/[project key]/worktrees/[worktree key]/worktree.json
 projects/[project key]/worktrees/[worktree key]/knowledge/   profile.json, index.sqlite (derived, rebuildable)
 projects/[project key]/worktrees/[worktree key]/sessions/[session id]/
-    session.json      the user's original request (verbatim), project, worktree, plugin version
+    session.json      the user's original request (verbatim), project, worktree, plugin version,
+                      the Claude Code session id when Claude Code provides one
+    intent.jsonl      what the user said later (verbatim), what the Concierge inferred, what the Builder found
     tasks.jsonl       the ledger
     budget.json       mode, limits, mode history, closing record
-    snapshots/  evidence/  observer/  judge/  payloads/[ID]/  reviews/[ID].md
+    snapshots/  evidence/  observer/  judge/  builder/  payloads/[ID]/  reviews/[ID].md
     artifacts/[ID]/   (screenshots, design exports, measurements, with manifest.md; listed in the package)
     outbound/   (evidence.py git: evidence/push.diff; pr/[branch].md)
     quarantine/[date]-[slug]/   (quarantine.py fetch: original/, sanitized/, provenance.json, scan.md)

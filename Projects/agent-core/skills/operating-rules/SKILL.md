@@ -136,8 +136,11 @@ in its brief as the user's go. The go comes from the user, in the main session.
 
 `claude --agent agent-core:concierge` starts a session in which the Concierge plans the goal as
 tasks in a ledger and dispatches them to the executor (the Builder), observer and judge agents, in a
-fast, standard or strict mode with budgets the ledger enforces. No change is done without the Judge's
-approval, a retry needs a new approach, and repeated failures stop instead of looping. Use it only that way: never
+fast, standard or strict mode with budgets the ledger enforces. The user's own words are kept
+verbatim and stay the authority for intent; a changed requirement is a recorded revision, never a
+silent rewrite. The Builder verifies its work before review, no change is done without the Judge's
+approval, a retry needs a new approach, and repeated failures or disputed reviews stop instead of
+looping. Use it only that way: never
 delegate to the Concierge from a normal session, and never make it the default `agent` in any
 settings file. In it, the rules above become gates (outbound, inbound, setup) that the Concierge
 runs, and the user's go is recorded against the exact reviewed payload and review (`task-ledger`).

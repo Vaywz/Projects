@@ -1,6 +1,6 @@
 ---
 name: task-ledger
-description: The task ledger and gate protocol of the opt-in Concierge pipeline (a session started with `claude --agent agent-core:concierge`) - tasks.py commands, task fields and states, execution modes and budgets, invocation tracking, the anti-loop stop rules, the Judge's bound verdict, the outbound, inbound and setup gates, and the approval record that ties the user's go to the exact reviewed payload and review. Loaded by the concierge agent at the start of its session and read by the executor, judge and observer it dispatches. Not for personal to-do lists, project issue trackers or planning in a normal session.
+description: The task ledger and gate protocol of the opt-in Concierge pipeline (a session started with `claude --agent agent-core:concierge`) - tasks.py commands, task fields and states, execution modes and budgets, invocation tracking, the anti-loop stop rules, the user's recorded intent and requirement revisions, verification profiles, the Judge's bound verdict and structured findings, Review Arbitration, the outbound, inbound and setup gates, and the approval record that ties the user's go to the exact reviewed payload and review. Loaded by the concierge agent at the start of its session and read by the executor, judge and observer it dispatches. Not for personal to-do lists, project issue trackers or planning in a normal session.
 ---
 
 # Task ledger
@@ -67,15 +67,28 @@ project and worktree, writing nothing.
 | `checks ID` | each registered check with the exact line to run from the project root and its output file | the evidence folder |
 | `evidence ID` | writes the Judge's review package `evidence/[ID]/evidence-[attempt].md` (with the task's playbooks, the hashes of its knowledge sources and of its `artifacts/[ID]/` files) and records its sha256 and progress fingerprint; refused while the Builder is still active | the package, ledger |
 | `hash PATH` | the sha256 `stage` would record, with each file's line | nothing |
+| `intent add --source user\|concierge\|builder --kind K (--stdin\|--text T) [--task ID] [--message-id X] [--source-at T]` | records what the user said (verbatim), what the Concierge inferred or what the Builder discovered | `intent.jsonl` |
+| `intent show [--task ID] [--json]` | the original request and those records, labelled by source | nothing |
+| `brief ID` | the task's revision, criteria, verification profile and budget, and the user's statements verbatim (for the Builder and Observer) | nothing |
+| `revise ID --intent U# --accept A [--accept A] [--instructions I] [--reason R]` | a new requirement revision from the user's recorded words; supersedes the attempt in flight | ledger |
+| `record-builder ID` (report on stdin) | keeps the Builder's report as stage 2 material for the Judge | ledger, `builder/` |
+| `arbitrate ID` (record on stdin) | the Review Arbitration after the second rejection | ledger |
+| `audit` | deterministic orchestration checks; `AUDIT: CONSISTENT` (exit 0) or findings (exit 1) | nothing |
 
 Exit codes: 0 done; 1 refused for a reason to fix (a missing flag, an invalid report); 2 refused by a
 budget, a stop rule or a terminal state (`STOP`, `BUDGET`): do not do it another way; 3 `STALE` or
 `DUPLICATE`: ignore the result.
 
+`add-task` also takes `--verify none|targeted|tdd|strict` with `--verify-reason R` (the authority for
+tests), `--intent U#` (the user's words a task comes from) and `--revises ID` (a follow-up of done work);
+`invoke` takes `--review orchestration` for the Observer; `record-observer` takes `--mode orchestration`.
+What they mean and when to use them: [quality.md](references/quality.md).
+
 Add tasks with `add-task`, one command per task, in dependency order. Claude Code's shell check
 refuses a command that holds `{` together with a quote, so keep braces out of every ledger command you
-write yourself. The verbatim records are the exception: the user's request (`new --stdin`), an
-Observer report (`record-observer`) and a Judge report (`record-judge`) go in unchanged, in a quoted
+write yourself. The verbatim records are the exception: the user's request (`new --stdin`, `intent add
+--stdin`), an Observer report (`record-observer`), a Judge report (`record-judge`), the Builder's report
+(`record-builder`) and an arbitration (`arbitrate`) go in unchanged, in a quoted
 heredoc; if Claude Code asks before running one, the user approves it.
 
 ## Modes and budgets
@@ -87,6 +100,7 @@ heredoc; if Claude Code asks before running one, the user approves it.
 | agent invocations per session (every role, resumed or replacement agents included) | 3 | 16 | 40 | hard |
 | planning (PLAN-ONLY) / Judge / Observer invocations | 0 / 1 / 0 | 6 / 6 / 4 | 15 / 15 / 20 | hard |
 | agents active at once | 2 | 2 | 2 | hard |
+| the Builder's corrective verification cycles per attempt (`max_verify_cycles`, at most 3) | 0 | 2 | 3 | instruction inside one invocation; not a live stop (only `maxTurns` is): the ledger checks the record afterwards and flags it over the limit |
 | target duration | 180 s | 600 s | 1200 s | advisory |
 
 Hard limits are enforced by the ledger: it refuses the dispatch, invocation or task that would exceed
@@ -111,7 +125,12 @@ a block they lifted). The ledger refuses a hypothesis retry (exit 2, `STOP`) whe
 - the hypothesis repeats an earlier one (case and punctuation ignored);
 - the Observer's LOOP review ended with `OBSERVER: STOP`;
 - attempts are used up, or fewer than two invocations are left;
-- in strict mode, a third attempt has no LOOP review of the second.
+- in strict mode, a third attempt has no LOOP review of the second;
+- the task was rejected twice and the latest rejection has no arbitration with outcome RETRY
+  (`arbitrate`, [quality.md](references/quality.md), "Review Arbitration").
+
+Comparisons of failing criteria use the current criteria, and the no-progress rule compares attempts
+of the same requirement revision. A refused retry is recorded on the task (`loop_stops`).
 
 An invocation is refused when the session is closed, the task is terminal, a cap is reached, or it
 would restart a step: one plan per attempt, one Builder per attempt and stage (EXECUTE or PREPARE,
@@ -130,12 +149,18 @@ that is not gated outbound, and (exit 2, `STOP`) the reverse Penpot direction or
 in the same session. `knowledge` lists at most six project knowledge sources the brief relies on (paths
 relative to the project, inside it, existing when the task is added; from `agentcore_knowledge.py
 context`); the review package lists each with its current sha256 or `missing`, and they change no
-budget. The script keeps
+budget. `verify` is the task's verification profile (`none` when not given and no check is
+registered, otherwise `targeted`), `verify_reason` its authority, `intent` the intent records it comes
+from, `revises` the done task a follow-up changes. The script keeps
 `criteria_sha256`, `attempts`, `result`, `updated`, `payload`, `review`, `shown`, `approval`,
 `observer` (one record per Observer report), `invocations` (id, role, attempt, status, start and end,
 agent id, reported usage, stale), `evidence_records` (path, sha256, progress fingerprint), `judge`
 (verdict, bound criteria and evidence hashes, per-criterion results, failing criteria, report path and
-sha256), `failures` and `retries` (fingerprints and hypotheses), `stop_reason` and `history`.
+sha256), `failures` and `retries` (fingerprints and hypotheses), `stop_reason` and `history`; since 0.6.0 also
+`revision` and `revisions` (earlier criteria and instructions, kept), `bindings` (per attempt: revision,
+criteria hash, the last intent record known at dispatch, profile), `superseded` (attempts a revision
+cut short), `arbitrations`, `builder_reports`, `loop_stops` and `follow_up`. Judge records carry the
+revision, structured findings with stable ids and any stage 2 material read.
 Session-level state is in `budget.json` next to the ledger: mode, limits, mode history and the closing
 record.
 
@@ -144,10 +169,12 @@ States:
 - `dispatched` -> `done`, `failed`, `pending`, `awaiting_go` (only through `stage`), `blocked`, `stopped`
 - `awaiting_go` -> `approved` (only through `approve`), `pending`, `failed`, `cancelled`, `blocked`, `stopped`
 - `approved` -> `done` (only while the go still verifies), `failed`, `pending`, `stopped`
-- `failed` -> `pending` (a retry), `escalated`, `cancelled`, `blocked`, `stopped`
+- `failed` -> `pending` (a retry), `escalated`, `cancelled`, `blocked`, `stopped`; `dispatched` only
+  through `arbitrate` (REVIEW_AGAIN), which also moves it to `stopped` or `blocked`
 - `escalated` -> `pending`, `cancelled`, `stopped` (kept for sessions from 0.1.x)
 - `blocked` -> `pending` (only with `--user`), `cancelled`, `stopped`
 - `done`, `cancelled`, `stopped`: terminal, never restarted.
+- `revise` moves any other state back to `pending` (a go and an attempt in flight become void).
 
 `failed`, `blocked` and `stopped` need `--result` (the reason). `done` needs, besides a verified go
 (gated) and an intact SAFETY CLEAR (risky), the Judge's APPROVED for the current attempt bound to the
@@ -168,7 +195,7 @@ it at the start of the session and passes its path in every brief.
 - **The payload and the review are the hash.** Any edit after `stage`, even a typo fix, needs a new
   review, a new stage, a new showing and a new go.
 - **The verdict is bound.** `record-judge` refuses a report whose `BINDING` names another task,
-  attempt, criteria hash or evidence hash (STALE), a second verdict on the same evidence (DUPLICATE), a
+  attempt, criteria hash, evidence hash or revision (STALE), a second verdict on the same evidence (DUPLICATE), a
   criterion the task does not have, a missing criterion, an APPROVED with failures, and a REJECTED
   without a failure or BLOCKING finding.
 - **One Concierge per ledger.** Writes hold a lock, but two sessions on one ledger still overwrite
@@ -178,8 +205,10 @@ it at the start of the session and passes its path in every brief.
   worktree and session. A ledger works only from the worktree that made it: continue a session from
   the same checkout. Without git, the folder the session started in is the project, so start the
   Concierge from the project's top folder.
-- **Sessions from 0.2.0 and 0.4.0** continue unchanged: their tasks simply have no `workflows` or
-  `knowledge`.
+- **Sessions from 0.2.0, 0.4.0 and 0.5.0** continue unchanged: their tasks are on revision 1 with no
+  verification profile (treated as before), they have no `intent.jsonl` (the original request in
+  `session.json` is U0), and earlier Judge reports without `FINDING:` lines stay valid. Nothing is
+  rewritten on upgrade; a closed session is never modified.
 - **Sessions from 0.1.1** have no `budget.json`: run `T mode ...` first (any mode; limits cannot be
   set by flag once work was dispatched). Their usage counts start from what 0.2.0 records, and a
   `cancelled` task is now terminal.
