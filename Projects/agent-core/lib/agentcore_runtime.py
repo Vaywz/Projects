@@ -406,7 +406,10 @@ LEARN_KINDS = ("workflow", "bug", "correction", "missing-instruction", "outdated
                # 0.7.0 Product Delivery: a sourced industry or UX/UI research finding (with a review date), a validated
                # UX/UI pattern, component, journey or accessibility fix, an approved brand-system convention (project
                # only: a client's brand never leaves its project)
-               "research", "design", "brand")
+               "research", "design", "brand",
+               # 0.8.0 Infrastructure Governance: a verified operational fact or fix about this project's infrastructure
+               # (metadata only: never a secret, host credential or connection string)
+               "infrastructure")
 LEARN_STATUS = ("verified", "adopted", "rejected", "deferred")
 LEARN_OPEN = ("open", "verified")  # still waiting for a managing-skills decision
 _SECRETISH = re.compile(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}"

@@ -83,13 +83,17 @@ HASH_LIMIT = 4 * 1024 * 1024     # bytes of one file hashed
 MAX_FILES = 400                  # project files indexed at most
 MAX_REFS = 20                    # file references kept per record
 NODE_TYPES = ("project", "component", "technology", "file", "skill", "rule", "agent", "workflow", "decision",
-              "problem", "solution", "verification", "candidate", "instruction", "reference", "doc", "dependency")
+              "problem", "solution", "verification", "candidate", "instruction", "reference", "doc", "dependency",
+              # 0.8.0: approved infrastructure metadata (lib/agentcore_infra.py), retrieved only for infrastructure work
+              "client", "environment", "infrastructure", "risk")
 RELS = ("depends_on", "applies_to", "implemented_in", "verified_by", "conflicts_with", "supersedes", "relates_to",
         "solves", "derived_from", "contains", "uses", "declared_in")
 MARKABLE = ("verified", "active", "stale", "superseded", "archived", "rejected")
 OUT_OF_USE = {"archived", "rejected", "superseded"}
-NOT_RETRIEVED = {"project", "technology", "workflow", "file", "verification"}
-METADATA_TYPES = {"project", "technology", "workflow", "file", "verification"}   # structure, not knowledge
+NOT_RETRIEVED = {"project", "technology", "workflow", "file", "verification", "client", "environment"}
+METADATA_TYPES = {"project", "technology", "workflow", "file", "verification", "client", "environment"}  # structure
+INFRA_TYPES = {"client", "environment", "infrastructure", "risk"}
+INFRA_WORKFLOWS = {"devops", "crypto-readiness"}  # only these bring infrastructure records into a context package
 DERIVED_TYPES = {"component", "dependency"}       # facts read mechanically from configuration files
 TEXT_TYPES = {"instruction", "skill", "reference", "rule", "agent", "decision"}   # Markdown the checks read
 DEFAULT_LIMITS = {"max_records": 6, "max_depth": 1, "max_chars": 2400, "max_expand": 3}
@@ -120,7 +124,8 @@ DETECTION_FILES = {"composer.json", "package.json", "pyproject.toml", "requireme
                    "playwright.config.js", "composer.lock", "package-lock.json"}
 GENERIC_NAMES = {"project", "app", "web", "site", "src", "code", "repo", "main", "work", "test", "demo"}
 TYPE_ORDER = {"rule": 0, "skill": 1, "component": 2, "reference": 3, "solution": 4, "problem": 5, "decision": 6,
-              "agent": 7, "candidate": 8, "instruction": 9, "doc": 10, "dependency": 11}
+              "agent": 7, "candidate": 8, "instruction": 9, "doc": 10, "dependency": 11, "infrastructure": 12,
+              "risk": 13}
 
 SECRETISH = rt._SECRETISH
 INJECTION = re.compile(r"(?i)(ignore (?:all |any )?(?:the )?(?:previous|prior|above|earlier) instructions|disregard "
@@ -218,6 +223,16 @@ def workflows_module():
         spec.loader.exec_module(mod)
         _WF.append(mod)
     return _WF[0]
+
+
+_INFRA = []
+
+
+def infra_module():
+    if not _INFRA:
+        import agentcore_infra  # the plugin's own module (lib/)
+        _INFRA.append(agentcore_infra)
+    return _INFRA[0]
 
 
 def access_for(pl, settings=None):
@@ -470,7 +485,7 @@ def fingerprint(pl, files, disc=None, settings=None, acc=None):
                 h.update(("dir %s\n" % entry.name).encode("utf-8"))
     except OSError:
         pass
-    for extra in (pl["state"], rt.learning_file()):
+    for extra in (pl["state"], rt.learning_file(), pl["info"]["project_dir"] / "infra" / "registry.json"):
         try:
             st = extra.stat()
             h.update(("%s|%d|%d\n" % (extra.name, st.st_size, st.st_mtime_ns)).encode("utf-8"))
@@ -919,6 +934,23 @@ def build(pl, files, truncated, disc, acc):
             if path and path in scope:
                 edge(cid, "applies_to", rid, "proposed", "candidate scope")
 
+    # approved infrastructure metadata: verified, active registry records of this project only (no credential references,
+    # observations or journal); retrieved only for infrastructure work
+    try:
+        irecs, iedges = infra_module().knowledge_records()
+    except Exception:  # noqa: BLE001 - an unreadable registry never stops the index
+        irecs, iedges = [], []
+    for rec in irecs:
+        if rec["id"] not in records:
+            add(rec)
+    for src, rel, dst, status, evidence in iedges:
+        for nid in (src, dst):
+            kind = nid.split(":", 1)[0]
+            if nid not in records and kind in ("verification", "workflow", "environment"):
+                add({"id": nid, "type": kind, "title": nid.split(":", 1)[1][:120], "verification": "verified"})
+        if src in records and dst in records:
+            edge(src, rel, dst, status, evidence)
+
     # lifecycle decisions and relations (state.jsonl), in order
     verify_events = {}
     for e in events:
@@ -1273,6 +1305,7 @@ def score(r, q, wanted_workflows, files, globs_of, mentions_of):
 def context(text, workflows=(), files=(), mode="standard", include_candidates=False, overrides=None,
             components=()):
     pl = places()
+    infra_wanted = mode != "fast" and bool(INFRA_WORKFLOWS & {w.lower() for w in workflows or ()})
     root = pl["root"]
     files = [project_path(root, f) for f in files or ()]
     wanted = [project_path(root, c[len("component:"):] if c.startswith("component:") else c) for c in components or ()]
@@ -1307,12 +1340,14 @@ def context(text, workflows=(), files=(), mode="standard", include_candidates=Fa
     for r in records.values():
         if r["type"] == "instruction" and Path(r["source_path"]).name.upper() == "CLAUDE.MD":
             continue  # Claude Code loads it in every session already
-        if r["source_path"] == "" and r["type"] not in ("candidate", "problem", "solution"):
+        if r["source_path"] == "" and r["type"] not in ("candidate", "problem", "solution", "infrastructure", "risk"):
             continue
         if r["type"] in METADATA_TYPES:
             continue
         reason = None
-        if r["id"].startswith("candidate:") and r["lifecycle"] != "verified" and not include_candidates:
+        if r["type"] in INFRA_TYPES and not infra_wanted:
+            reason = "infrastructure (only for infrastructure work: --workflow devops; never in fast mode)"
+        elif r["id"].startswith("candidate:") and r["lifecycle"] != "verified" and not include_candidates:
             reason = "unverified learning candidate (--include-candidates shows them)"
         elif r["lifecycle"] in OUT_OF_USE:
             reason = "archived, superseded or rejected"
@@ -1336,7 +1371,10 @@ def context(text, workflows=(), files=(), mode="standard", include_candidates=Fa
     def entry(r, why, via=None):
         state = r["lifecycle"] + (", verified %s" % r["verified_at"][:10] if r["verification"] == "verified"
                                   and r["verified_at"] else ", " + r["verification"])
-        loc = r["source_path"] or ("learning candidate, seen %s time(s), from %s"
+        loc = r["source_path"] or ("infrastructure registry in the runtime (agentcore_infra.py record show %s)"
+                                   % r["id"].split(":", 1)[1] if r["type"] == "infrastructure" else
+                                   "infrastructure registry risks" if r["type"] == "risk" else
+                                   "learning candidate, seen %s time(s), from %s"
                                    % (r.get("count", 1), r.get("provenance") or "unrecorded source"))
         line = "%s [%s] %s - %s -> %s" % (r["id"], state, r["title"], shorten(r["summary"], 200), loc)
         if r["source_path"]:
@@ -1368,6 +1406,8 @@ def context(text, workflows=(), files=(), mode="standard", include_candidates=Fa
                 if len(related) >= limits["max_expand"] or r is None or nid in chosen:
                     continue
                 if r["type"] in NOT_RETRIEVED or r["lifecycle"] in OUT_OF_USE or "suspicious" in r["tags"]:
+                    continue
+                if r["type"] in INFRA_TYPES and not infra_wanted:
                     continue
                 if wanted and r.get("component") and r["component"] not in wanted:
                     continue

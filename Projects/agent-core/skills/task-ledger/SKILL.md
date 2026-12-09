@@ -54,7 +54,7 @@ project and worktree, writing nothing.
 | `show ID` | the task as JSON: attempts, history, invocations, failures, retries, evidence, verdicts, payload, approval | nothing |
 | `summary` | goal, mode, counts by status, awaiting a go, blocked and stopped tasks with their reasons | nothing |
 | `set ID STATUS [--result TEXT] [--hypothesis H --expect E] [--user QUOTE]` | a legal transition (States, Retries) | ledger, snapshot |
-| `invoke ID --role planner\|executor\|observer\|judge` | checks budgets, state and the no-restart rules, then records an active invocation and prints its id | ledger |
+| `invoke ID --role planner\|executor\|observer\|judge\|devops` | checks budgets, state and the no-restart rules, then records an active invocation and prints its id | ledger |
 | `finish INV --status completed\|max_turns\|failed [--agent-id X] [--tokens N] [--tool-uses N] [--duration-ms N]` | records the end; `STALE` or `DUPLICATE` (exit 3) means the result is ignored | ledger |
 | `cancel INV --stopped yes\|no [--note T]` | marks an invocation cancelled; with `no`, its late result will be STALE | ledger |
 | `record-observer ID --mode safety\|loop` (report on stdin) | writes the Observer's report verbatim to `observer/`, records its verdict (CLEAR, BLOCK; LOOP or STOP) and sha256; needs a finished Observer invocation | ledger, the report |
@@ -81,8 +81,11 @@ budget, a stop rule or a terminal state (`STOP`, `BUDGET`): do not do it another
 
 `add-task` also takes `--verify none|targeted|tdd|strict` with `--verify-reason R` (the authority for
 tests), `--intent U#` (the user's words a task comes from), `--revises ID` (a follow-up of done work)
-and `--delivery DID:STAGE` (a product-delivery stage; not in fast mode: specialized-workflows,
-`product-delivery`);
+`--delivery DID:STAGE` (a product-delivery stage; not in fast mode: specialized-workflows,
+`product-delivery`) and `--infra RECORD` (an infrastructure registry record; not in fast mode, strict for
+staging, production and unknown environments: specialized-workflows, `references/infrastructure/governance.md`);
+`invoke --role devops` starts the read-only DevOps agent for such a task (or a devops or crypto-readiness
+task) while it is dispatched, once per attempt, within the planning budget;
 `invoke` takes `--review orchestration` for the Observer; `record-observer` takes `--mode orchestration`.
 What they mean and when to use them: [quality.md](references/quality.md).
 
@@ -155,7 +158,10 @@ budget. `verify` is the task's verification profile (`none` when not given and n
 registered, otherwise `targeted`), `verify_reason` its authority, `intent` the intent records it comes
 from, `revises` the done task a follow-up changes, `delivery` (since 0.7.0) the product delivery, stage
 and approved requirements revision the task was planned on (`brief` names the delivery's handoff,
-`evidence` adds its facts, `audit` reports a newer revision or a mismatched freeze). The script keeps
+`evidence` adds its facts, `audit` reports a newer revision or a mismatched freeze), `infra` (since 0.8.0)
+the infrastructure record, its environment and hash (`evidence` adds an "Infrastructure" section with the
+task's operations, Sentinel results and journal integrity; `audit` reports a changed record, a stale or
+invalid approval or a broken journal). The script keeps
 `criteria_sha256`, `attempts`, `result`, `updated`, `payload`, `review`, `shown`, `approval`,
 `observer` (one record per Observer report), `invocations` (id, role, attempt, status, start and end,
 agent id, reported usage, stale), `evidence_records` (path, sha256, progress fingerprint), `judge`
@@ -209,8 +215,8 @@ it at the start of the session and passes its path in every brief.
   worktree and session. A ledger works only from the worktree that made it: continue a session from
   the same checkout. Without git, the folder the session started in is the project, so start the
   Concierge from the project's top folder.
-- **Sessions from 0.6.0** continue unchanged: their tasks have no `delivery` field and their review
-  packages no "Product delivery" section.
+- **Sessions from 0.6.0 and 0.7.0** continue unchanged: their tasks have no `delivery` or `infra` field
+  and their review packages no "Product delivery" or "Infrastructure" section.
 - **Sessions from 0.2.0, 0.4.0 and 0.5.0** continue unchanged: their tasks are on revision 1 with no
   verification profile (treated as before), they have no `intent.jsonl` (the original request in
   `session.json` is U0), and earlier Judge reports without `FINDING:` lines stay valid. Nothing is

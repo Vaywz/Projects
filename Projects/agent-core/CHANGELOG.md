@@ -1,5 +1,104 @@
 # Changelog
 
+## 0.8.0
+
+Infrastructure governance: safe, bounded, auditable work on servers, deployments, backups,
+certificates and environments, relying on technical controls where they exist and saying where they
+do not. Everything in 0.7.0 is kept: the four agents, nine skills, thirteen playbooks, eleven stack
+notes, the fast, standard and strict modes, budgets and anti-loop rules, user intent and requirement
+revisions, adaptive verification, the two-stage Blind Judge, Review Arbitration, analytics and
+distillation, the Knowledge Engine, product delivery, visual QA and Penpot, every gate and the runtime
+isolation. No OpenAI, Codex or other provider; nothing installed or connected. Design:
+`docs/decisions/0015`; protocol: `skills/specialized-workflows/references/infrastructure/governance.md`.
+
+- **No remote execution.** No supported mechanism restricts a shell, SSH, database or cloud client
+  used from a plugin, so AgentCore plans, validates, approves, simulates and hands over. The only
+  operation it runs is `config-metadata` (local, in-process, read-only hashing of a project file).
+  Without a restricted executor, `I run` is denied: the system fails safe.
+- **Infrastructure script** (`lib/agentcore_infra.py`, `I`): per project in the runtime directory,
+  standard library, no network. Registry with one client and project (never moved), records with
+  environment, source of the classification, services, configuration paths, capabilities, playbooks,
+  risks, dependencies and credential references (`SCHEME:LOCATOR`, never values). Secret-looking
+  values and secret field names are refused everywhere. Identity verification with the user's words,
+  stale after a change or 90 days.
+- **Environments** local, development, testing, staging, production, unknown; a classification needs
+  the user's words or a project file naming it, reclassifying needs the user's words again; unknown
+  is never safe (dry runs only; strict mode like production).
+- **Context hierarchy** core, company, client, project, component, environment: single registered
+  files, outside the project only with the user's words, hashed and reported as CHANGED; never
+  folders, `.env` files or parent and sibling directories.
+- **Typed operations, deny by default**: nine read-only and eight change operations; parameters
+  validated against the record (a service must be listed, a path must be a registered configuration
+  file, versions and counts by strict patterns). No command strings, executables or interpolation.
+- **Approval binding.** `I review` shows the operation with a sha256 over target, environment,
+  operation, parameters, payload, requirement revision, record and observed state; `I approve` needs
+  that review shown, a 12-character prefix and the user's own go (not the original request or the
+  operation's reason). Any change, expiry (24 hours by default, 168 at most) or one use invalidates
+  it; a staging approval never covers production. Production and staging changes need complete review
+  fields (a real rollback included), a verified identity and a current, non-synthetic observation.
+- **Sentinel** (`I check`): deterministic verdicts for simulate, approve, handover and run from
+  target, environment, capability, parameters, playbook, review fields, identity, current state,
+  re-observation after a failure (executed or reported), the bound ledger task's scope, revision and
+  mode, the operation budget, dry-run budget, approval and executor. No agent, monitor or hook.
+- **Journal**: hash-chained JSONL with a head file; proposed, simulated, approved, handed over,
+  executed, failed and claimed entries kept apart; no secret values or whole configuration files; log
+  excerpts redacted and bounded. Tamper-evident, not tamper-proof (local, same user).
+- **Drift** (`I baseline`, `I drift`): DRIFT, POSSIBLE DRIFT (stale or synthetic observation), MISSING,
+  NEW, UNCHANGED; exit 1 only on confirmed drift; nothing corrected, no background scan.
+- **Crypto readiness**: an explicit `crypto-readiness` playbook (min. standard) and `I crypto add|report`:
+  an inventory by category, location, owner and change method, classified by established families,
+  with review dates and dated advisory references; private keys refused. Ideas adapted, in our own
+  words, from crypto-readiness-kit (MIT; provenance in `docs/decisions/0015`).
+- **DevOps agent** (`agent-core:devops`, Sonnet, medium, 10 turns, Read, Glob, Grep): inventory,
+  configuration review, plans, drift and incident analysis as structured blocks; never connects,
+  changes or approves. The ledger starts it only for `--infra`, devops or crypto-readiness tasks,
+  never in fast mode, once per attempt, within the planning budget.
+- **Ledger**: `add-task --infra RECORD` (refused in fast mode; staging, production and unknown need
+  strict); the review package's "Infrastructure" section (record changes, journal integrity, each
+  operation's labelled outcomes and approval state); audit findings for changed records, broken
+  journals and invalid approvals; the Builder's brief names the record without its details.
+- **Knowledge**: verified records become `infrastructure`, `environment`, `client` and `risk` nodes
+  (no credential references, observations or journal), retrieved only for devops or crypto-readiness
+  work and never in fast mode; `infrastructure` learning candidates.
+- **Playbooks**: the `devops` playbook gains a short on-demand section; nine infrastructure playbooks
+  (read-only assessment, deployment preparation, service configuration review, migration planning,
+  backup verification, rollback preparation, certificate readiness, configuration drift, incident
+  documentation) and the governance protocol in `references/infrastructure/`, read only when needed.
+- **Tests**: twenty deterministic tests on synthetic fixtures (registry, isolation, context,
+  environments, parameters, approvals and invalidation, expiry, labelled outcomes, journal tampering
+  and redaction, Sentinel scope and budget, DevOps role, drift, read policy, crypto, knowledge
+  bounds, fast mode, migration, progressive disclosure).
+
+- **Approvals** are single-use and bound to the operation id, its payload hash, target, environment,
+  the target record and its verification, the observed state and baseline, the playbook and the bound
+  task's requirement revision; any change invalidates them, and they expire (24 hours by default,
+  168 at most). Once an operation is handed over or executed, the Sentinel refuses to approve or hand
+  it over again: a new run needs a new operation. Approval and handover each check and write under
+  one per-project lock, so concurrent sessions and worktrees of the same project share one journal
+  and cannot both use one approval.
+- **Read policy**: configuration references, environment sources, context sources inside the
+  project, files given to `observe` and the `config-metadata` read follow the project's `Read()` deny
+  rules and `K exclude`; a context source is checked against them before any byte is read.
+
+What is enforced, and what is instruction only:
+
+- Enforced by the `I` script (deterministic, tested): no remote executor exists, so `I run` is denied
+  for everything but the local `config-metadata` read; the Sentinel verdicts; approval binding,
+  expiry and single use; the read policy and the refusal of secret values; the hash chain.
+- Enforced by Claude Code: the DevOps, Judge and Observer agents' tool lists (Read, Glob, Grep only).
+- Instruction only: the Builder's and Concierge's shells cannot be narrowed by a plugin, so staying
+  off servers, SSH, databases and cloud clients is an instruction for them. The script cannot tell
+  whether the `--go` it is given was really the user's reply to the review; that rests on the
+  Concierge following the gate. Read is not path-restricted beyond the project's own deny rules.
+
+Known limitations: the journal is local and editable by the same user: it is tamper-evident (a
+broken chain or head is detected by `I journal verify`), not tamper-proof. The lock is a lock file
+that is broken after 120 seconds, so a writer stalled longer than that could overlap another.
+Observations and reported outcomes are only as true as their source. All infrastructure tests use
+synthetic fixtures: nothing has been tested against a live server, deployment, backup, certificate
+store or real client environment, and the DevOps agent has not been exercised in a live session.
+There is no remote executor, so every change is handed over. Penpot remains experimental.
+
 ## 0.7.0
 
 Product delivery: a bounded lifecycle from client requirements and meeting transcripts through
