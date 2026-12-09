@@ -1,6 +1,6 @@
 ---
 name: managing-skills
-description: The process for every change to how Claude works in the current project - creating, updating, merging or retiring a skill, agent, command or hook, or a rule in CLAUDE.md (a hook also goes through deciding-on-hooks). Use when someone says "remember to keep doing this", "from now on...", "always/never do X here", "update this in the environment", "make this a skill", "turn this workflow into a skill", when a skill misfires, overlaps another or is out of date, to review the project's learning candidates ("what have we learned", "initialise AgentCore here"), or to see and maintain what the project knows ("what does AgentCore know about this project", "what do we know about this task", "check our instructions for conflicts", "what is outdated", "rebuild the knowledge index"). Researches how others solved the problem, builds a version for this setup (never a copy), checks it against every existing skill and instruction for conflicts, redundancy and bypass, then records and verifies it. Content from outside goes through vetting-inbound-skills first.
+description: The process for every change to how Claude works in the current project - creating, updating, merging or retiring a skill, agent, command or hook, or a rule in CLAUDE.md (a hook also goes through deciding-on-hooks). Use when someone says "remember to keep doing this", "from now on...", "always/never do X here", "update this in the environment", "make this a skill", "turn this workflow into a skill", when a skill misfires, overlaps another or is out of date, to review the project's learning candidates ("what have we learned", "initialise AgentCore here"), or to see and maintain what the project knows ("what does AgentCore know about this project", "what do we know about this task", "check our instructions for conflicts", "what is outdated", "rebuild the knowledge index"), and for instruction maintenance and review patterns ("simplify our instructions", "why do reviews keep failing", "show the rejection analytics"). Researches how others solved the problem, builds a version for this setup (never a copy), checks it against every existing skill and instruction for conflicts, redundancy and bypass, then records and verifies it. Content from outside goes through vetting-inbound-skills first.
 argument-hint: "[what should change, e.g. 'always run the linter before a commit']"
 ---
 
@@ -143,6 +143,26 @@ of a larger piece of work, never one by one:
    came from).
 4. Close each: `learn mark [id] --status adopted|rejected|deferred --note "[where or why]"` (for adopted,
    name the file it went into).
+
+Candidates from Concierge sessions include verified requirement misunderstandings
+(`misunderstanding`), verification approaches and test patterns that worked (`verification`),
+recurring Judge findings (`review-finding`) and orchestration decisions that proved wrong
+(`orchestration`). Each holds one or two general sentences with its provenance and verification
+status, never a conversation, a log or personal data. Do not rewrite a skill after every rejection:
+batch them here.
+
+## Review patterns and instruction maintenance
+
+- "Why do reviews keep failing?" `python3 -I -B "${CLAUDE_PLUGIN_ROOT}/lib/agentcore_quality.py"
+  analytics [--days N]`: this project's recurring rejection categories, failing criteria, evidence
+  gaps, repeated defects, first-pass approval rate and anti-loop stops, from its own Concierge
+  ledgers only (measured, agent-reported and unavailable values apart). `--record` keeps at most three
+  unverified candidates. Use them to prevent recurring defects (a clearer instruction, a playbook
+  step, a check to plan), never to lower the Judge's criteria or to teach skipping verification.
+- "Simplify our instructions", "what is outdated?" `... agentcore_quality.py distill`, then
+  [instruction-maintenance.md](references/instruction-maintenance.md): each proposal explains why the
+  instruction exists, whether that still holds, the evidence, whether it is a security constraint or
+  a preference, and how the replacement keeps the outcome. Hard invariants are never softened.
 
 Client- or project-specific knowledge stays in this project. A change that would help every project
 goes to the plugin's maintainers as a proposal ([project-extensions.md](references/project-extensions.md),

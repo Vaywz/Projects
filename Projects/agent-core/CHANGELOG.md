@@ -1,5 +1,110 @@
 # Changelog
 
+## 0.6.0
+
+Quality and intent: the pipeline keeps to what the user actually asked for, the Builder verifies its
+work before the independent review, and review disputes end instead of looping. All four agents, the
+nine skills, twelve playbooks, eleven stack notes, the fast, standard and strict modes, budgets,
+anti-loop rules, the Blind Judge, approval gates, runtime isolation, the read-only Judge and Observer,
+the Knowledge Engine and graph, and the optional Penpot workflow are kept. No new agent or skill; no
+OpenAI, Codex or other provider integration. Design: `docs/decisions/0012` and `0013`; protocol:
+`skills/task-ledger/references/quality.md`.
+
+- **User intent.** The original request stays U0 in `session.json`; later clarifications, corrections,
+  changes, decisions and requests are recorded verbatim (`T intent add --source user --stdin`) in the
+  session's `intent.jsonl`, apart from the Concierge's assumptions and interpretations (A#) and the
+  Builder's discoveries (B#). Message ids and times are stored only when given and well-formed; the
+  Claude Code session id is stored when Claude Code provides it, otherwise "reference not available".
+  Nothing from other sessions or whole conversation logs is copied. `T brief ID` gives the Builder the
+  user's words first, then the inferences, labelled; the Judge's package shows the same, by source.
+- **Requirement revisions.** `T revise ID --intent U# --accept ...` is the only way to change a task's
+  criteria: it needs the user's recorded change, correction or decision, refuses unchanged criteria and
+  more than 3 revisions, keeps every earlier revision, supersedes the attempt in flight (its late
+  results are STALE, its attempt is not counted again, its invocations still count), voids a go given
+  before, re-pends the task and names the agents to stop and the dependent tasks. Done tasks are not
+  reopened: a follow-up task names them with `--revises`. Budgets are never reset. Judge verdicts bind
+  to the revision (`BINDING: ... revision=N`).
+- **Intake.** The Concierge classifies every message (new request, clarification, correction, change,
+  decision, approval, question, cancellation) before acting; the ledger refuses a task that duplicates
+  one already in the session (same title and the same criteria or instructions) unless it was cancelled.
+- **Adaptive verification.** Profiles `none`, `targeted`, `tdd`, `strict` per task (`--verify`, with
+  `--verify-reason` and a registered `--check` for test-first work; refused in fast mode). The Builder
+  writes requirements-first tests where they fit, runs at most 0, 2 or 3 corrective cycles (fast,
+  standard, strict) inside its one run, never edits a test to make it pass, never installs a
+  dependency, and records the runs in `artifacts/[ID]/verification-[attempt].md`. The ledger parses
+  that record: the test-first sequence is `complete` when at least one behaviour test failed before
+  the change with its failure recorded (a meaningful RED; an error is not one) and every test passes
+  after it; regression tests (`| regression`) may pass before. Cycles over the budget are flagged
+  afterwards: the limit is not a live interruption (only `maxTurns` is). TDD is never required for
+  documentation, disposable helpers or trivial non-functional changes. The record is the Builder's
+  evidence, kept apart from the Concierge's independent checks.
+- **Two-stage review and structured findings.** The Judge reviews the clean-room package first and may
+  open the Builder's recorded report (`T record-builder`) only for a specific concern, naming it with a
+  `STAGE2:` line. Findings use `FINDING: id | C#|P-…|- | category | severity | blocking | source |
+  evidence | fix: …` with eleven categories; an optional improvement, cosmetic preference, formatting
+  or unconfirmed doubt never blocks, and a blocking finding needs evidence and a fix. Every FAIL needs a
+  blocking finding in a structured report. Each finding gets a stable id (category, criterion text,
+  source file without line), so the same defect is recognised across attempts. Reports without
+  `FINDING:` lines remain valid.
+- **Review Arbitration.** After a second rejection of a task the ledger refuses another retry until the
+  Concierge records `T arbitrate ID`: each blocking item assessed valid, invalid or optional with a
+  reason, and one outcome. RETRY needs a valid item, attempts and invocations left and no deterministic
+  stop; REVIEW_AGAIN (one fresh blind review, once per task) only when no item is valid;
+  OPTIONAL_FOLLOW_UP, STOP_AND_REPORT, BLOCKED and ASK_USER end the task's work. An arbitration never
+  approves anything: only a Judge verdict does.
+- **Orchestration checks.** `T audit` checks the ledger's facts (duplicates, user changes applied to no
+  task, agents on superseded revisions or closed tasks, due arbitrations, open Observer corrections,
+  test-first tasks done without a complete record, exhausted budgets). The Observer gains an
+  ORCHESTRATION review of the Concierge's own decisions, on demand only (`invoke --review
+  orchestration`, once per attempt, never in fast mode), ending in CONSISTENT or CORRECT.
+- **Rejection analytics.** New `lib/agentcore_quality.py analytics` reads only the current project's
+  own ledgers (default the last 10 days, at most 365; `--since`/`--until`, `--limit`, `--json`) and
+  reports measured values (categories, failing criteria, evidence gaps, repeated defects, arbitration
+  outcomes, loop stops, first-pass approval, attempts, revisions, durations), values reported by agents
+  (tokens, agent time) and what is not available, with no estimates presented as measurements.
+  `--record` keeps at most three unverified learning candidates, deduplicated. Example on a synthetic
+  project (three tasks with the same criteria; two rejected for the same defect at different lines):
+
+  ```
+  first-pass approval: 0.33 (1 of 3 tasks with a verdict were approved at their first review)
+  rejection categories: {'functional-defect': 2}
+  repeated failing criteria: {'totals over 100 get 10% off': 2}
+  evidence gaps (NOT CHECKED or BLOCKED): {'nothing else changed': 1}
+  repeated defects (stable finding ids): {'F-b544b072 (functional-defect in src/cart.py)': 2}
+  Reported by agents (not measured): {'agent_duration_ms_total': None, 'tokens_total': None, ...}
+  Not available: time spent by the user, cost, tokens of the Concierge itself, agent durations ...
+  ```
+- **Instruction distillation.** `agentcore_quality.py distill` reads the project's instruction files
+  through the knowledge engine's discovery and exclusions, writes nothing, and proposes: files over a
+  length limit, lines that weaken a policy, absolute wording for preferences, and duplicated lines.
+  Hard invariants (secrets, permissions, approvals, isolation, read-only roles, budgets, evidence,
+  production operations, installs, migrations) are listed as KEEP and never proposed. `managing-skills`
+  gains `references/instruction-maintenance.md`: every change still goes through its review and the
+  user's go.
+- **Learning candidates.** New kinds `misunderstanding`, `verification`, `review-finding` and
+  `orchestration` (problem or solution records in the knowledge index).
+- **Agents.** The Concierge records intent and revisions, chooses profiles, arbitrates and reports the
+  verification honestly; the Builder starts from `T brief`, verifies and reports `VERIFICATION:`; the
+  Judge reviews in two stages with structured findings; the Observer has the ORCHESTRATION mode. Tools,
+  models and turn limits are unchanged. The four agent prompts were distilled (690 to 560 lines, about 22%
+  fewer tokens): procedure that a reference already held is a pointer to its section, which a test
+  checks exists; the Concierge reads gates.md and quality.md only before its first changing task.
+- **Fast mode** stays as light as before: no intent file unless the user corrects something, no
+  internal retry, no arbitration, no Observer.
+- **Migration.** Nothing to migrate; no runtime file is rewritten and closed sessions are only read.
+  Open sessions continue (tasks without `revision` are on revision 1, without `verify` behave as
+  `none`; `budget.json` without the new limit gets the mode's default). New ledgers carry
+  `ledger_schema: 2`.
+- **Tests.** 28 new deterministic tests (intent, revisions, intake, verification, findings,
+  arbitration, orchestration, analytics, distillation, fast mode, migration and manifests).
+- **Known limitations.** Verified live: the plugin loads, a FAST read-only diagnostic session runs, and
+  existing knowledge records are retrieved without rebuilding the index. Not yet exercised in a live
+  session: STANDARD and STRICT changing tasks, `T revise` after a mid-task correction, review
+  arbitration, the Observer's ORCHESTRATION mode, the Judge's two-stage review and adaptive verification
+  on a real project, and `T audit` and distillation on real ledgers and instructions; the deterministic
+  tests cover their logic only. The context and prompt reductions are estimates from line and file
+  counts, not measured token usage. Tests ran on Windows only.
+
 ## 0.5.0
 
 Knowledge Evolution Engine: every project builds up its own reusable knowledge, skills, rules and

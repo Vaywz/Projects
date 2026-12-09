@@ -1,6 +1,6 @@
 # AgentCore
 
-AgentCore (`agent-core`, version 0.5.0) is HITEXIS's Claude Code plugin for any project: a review
+AgentCore (`agent-core`, version 0.6.0) is HITEXIS's Claude Code plugin for any project: a review
 before anything leaves the machine, vetting before anything comes in, one process for changing skills
 and instructions (with controlled project learning), instructions instead of hooks, pull requests only
 for Claude configuration repositories, the opt-in Concierge pipeline, in which every task is planned
@@ -8,7 +8,10 @@ in a ledger, done by a Builder and checked by an independent Judge, within a fas
 budget that the ledger enforces, on-demand specialized workflows (backend, frontend, UX/UI, DevOps,
 SEO and more, with optional visual QA and Penpot) that load only when a task needs them, and a small
 deterministic knowledge index per project, so each project builds up its own skills, rules and verified
-knowledge and every task starts from the few records that bear on it.
+knowledge and every task starts from the few records that bear on it. Since 0.6.0 the pipeline keeps
+the user's own words as the authority for intent, records requirement revisions instead of silently
+rewriting criteria, has the Builder verify its work (test-first where it fits) before the Judge sees
+it, and ends review disputes with a bounded, recorded arbitration instead of another loop.
 
 AgentCore was previously distributed as `hitexis-hive-mind` from the marketplace `hitexis`. To move
 an existing installation, see [Upgrading from hitexis-hive-mind](#upgrading-from-hitexis-hive-mind).
@@ -25,12 +28,13 @@ What changed: [CHANGELOG.md](CHANGELOG.md).
 ## Layout
 
 ```
-.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.5.0)
+.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.6.0)
 .claude-plugin/marketplace.json     marketplace "agent-core", listing this folder as its plugin
 .gitattributes                      LF line endings in the repository, for every OS
 agents/                             concierge, executor, judge, observer
 lib/agentcore_runtime.py            the AgentCore runtime directory: locations, isolation, sessions, learning candidates
 lib/agentcore_knowledge.py          the project knowledge index and graph: bootstrap, retrieval, lifecycle, checks
+lib/agentcore_quality.py            rejection analytics and instruction distillation for the current project (read-only)
 skills/operating-rules/             the standing rules (a plugin cannot ship a CLAUDE.md)
 skills/reviewing-outbound-content/  outbound review and go/no-go (references, scripts/evidence.py)
 skills/humanizing-outbound-writing/ last edit on text other people read (references)
@@ -38,7 +42,7 @@ skills/pushing-configuration/       pushes of Claude configuration repositories 
 skills/vetting-inbound-skills/      quarantine and vetting of outside content (references, scripts/quarantine.py, scan.py)
 skills/managing-skills/             every change to skills, agents, hooks and CLAUDE.md; project knowledge (references, scripts/inventory.py)
 skills/deciding-on-hooks/           hook requests: instructions first; a hook asks, never blocks
-skills/task-ledger/                 the Concierge's ledger, budgets and gates (references/gates.md, scripts/tasks.py)
+skills/task-ledger/                 the Concierge's ledger, budgets, gates, intent and review quality (references/gates.md, quality.md, scripts/tasks.py)
 skills/specialized-workflows/       router, playbooks (references/workflows/), stack notes (references/stacks/), scripts/workflows.py
 docs/decisions/                     architecture decision records
 docs/penpot-setup.md                optional Penpot MCP setup and authentication (the user's own)
@@ -54,10 +58,10 @@ standard library only.
 
 | Agent | Model, effort, turns | Tools | Role |
 |---|---|---|---|
-| `agent-core:concierge` | Sonnet, medium | the three agents below only, TaskStop, Skill, Read, Glob, Grep, Bash (ledger script and registered read-only checks), AskUserQuestion | main session only: chooses the mode, plans, dispatches, collects evidence, records the request, verdicts and the user's go; never implements |
-| `agent-core:executor` (the Builder) | Sonnet, medium, 20 | Read, Glob, Grep, Edit, Write, Bash, PowerShell, Skill, WebFetch, WebSearch; four Penpot tools when the user has connected Penpot (`submit_feedback`, `import_image` disallowed) | does one task, following the playbooks its brief names, and reports facts; no agents, nested sessions, other MCP connectors, publishing or messaging tools |
-| `agent-core:judge` | Sonnet, medium, 8 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | clean-room review of the ledger's evidence package, including design and screenshot artifacts, against fixed criteria; bound verdict |
-| `agent-core:observer` | Haiku, low, 6 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | reviews risky plans (SAFETY), including every Penpot script, and failure histories (LOOP); never the final acceptance |
+| `agent-core:concierge` | Sonnet, medium | the three agents below only, TaskStop, Skill, Read, Glob, Grep, Bash (ledger script and registered read-only checks), AskUserQuestion | main session only: classifies each message, records the user's words and requirement revisions, chooses the mode and verification profiles, plans, dispatches, collects evidence, records verdicts, arbitrations and the user's go; never implements |
+| `agent-core:executor` (the Builder) | Sonnet, medium, 20 | Read, Glob, Grep, Edit, Write, Bash, PowerShell, Skill, WebFetch, WebSearch; four Penpot tools when the user has connected Penpot (`submit_feedback`, `import_image` disallowed) | does one task from the user's own words (`T brief`), verifies it within a bounded internal loop (test-first for `tdd` tasks) and records the runs, following the playbooks its brief names, and reports facts; no agents, nested sessions, other MCP connectors, publishing or messaging tools |
+| `agent-core:judge` | Sonnet, medium, 8 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | two-stage review in one run: clean room on the ledger's evidence package (the user's words, the revision's criteria, independent checks, the Builder's verification record, design artifacts), then, for a specific concern only, the Builder's recorded report; structured findings; bound verdict |
+| `agent-core:observer` | Haiku, low, 6 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | reviews risky plans (SAFETY), including every Penpot script, failure histories (LOOP) and, on demand, the Concierge's own decisions (ORCHESTRATION); never the final acceptance |
 
 A stronger model can be passed for one call when the work is genuinely complex (for example the
 Observer on a strict plan). An optional independent tester is not a separate agent: deterministic
@@ -95,16 +99,17 @@ The Concierge picks a mode for each session and says which; the user can name on
 | Planning / Judge / Observer invocations | 0 / 1 / 0 | 6 / 6 / 4 | 15 / 15 / 20 |
 | Agents at once | 2 | 2 | 2 |
 | Target duration | 180 s | 600 s | 1200 s |
+| Builder's corrective verification cycles, inside its one run (checked afterwards from its record, not a live stop) | 0 | 2 | 3 |
 
 What is enforced, and how:
 
 | Kind | What | By |
 |---|---|---|
-| Hard | tasks, attempts, invocations (every role, resumed or replacement agents included), sub-limits, concurrency, terminal states, retry stop rules, no restart of a step, stale and duplicate results, the Judge's binding, immutable criteria, gates | the ledger script, which refuses the command |
+| Hard | tasks, attempts, invocations (every role, resumed or replacement agents included), sub-limits, concurrency, terminal states, retry stop rules, no restart of a step, stale and duplicate results (also from a superseded requirement revision), the Judge's binding, criteria changed only by a recorded revision, duplicate tasks, verification profiles' preconditions, structured findings, Review Arbitration, gates | the ledger script, which refuses the command |
 | Hard | agent turns (`maxTurns` 20 / 8 / 6) | Claude Code |
 | Observed | elapsed time, attempts, rejections, stale results; tokens and tool uses as reported by each agent | recorded in the ledger (`T budget`); the ledger cannot measure tokens itself |
 | Advisory | target duration | reported only: nothing stops a running agent on time |
-| Instruction | calling `invoke` before every agent, foreground dispatch, stopping obsolete agents | the Concierge's instructions; verdicts from uncounted agents are refused by the ledger |
+| Instruction | calling `invoke` before every agent, foreground dispatch, stopping obsolete agents, classifying messages, choosing profiles, the Builder's cycles inside its run, the order of the Judge's two stages | the agents' instructions; verdicts from uncounted agents are refused by the ledger, and `T audit` checks the facts |
 
 Change the defaults for all your sessions in the runtime directory's `config.json`:
 
@@ -184,6 +189,58 @@ Security limits ([decision 0008](docs/decisions/0008-penpot-tool-access-and-role
 - Penpot's own permission prompts stay yours: do not allow `mcp__penpot__execute_code` permanently.
 - That Claude Code resolves single full MCP tool names in a plugin agent's `tools` list is inferred from
   its documentation; confirm it in the first live session (manual test 9).
+
+## Quality and intent
+
+How the pipeline keeps to what you asked for and stops arguing with itself
+([decisions 0012](docs/decisions/0012-user-intent-and-requirement-revisions.md) and
+[0013](docs/decisions/0013-adaptive-verification-and-review-arbitration.md); the protocol:
+`skills/task-ledger/references/quality.md`).
+
+- **Your words are kept verbatim.** The first request is in `session.json`; later clarifications,
+  corrections, changes and decisions go to the session's `intent.jsonl`, apart from the Concierge's
+  assumptions and the Builder's discoveries. The Builder (`T brief ID`) and the Judge (the review
+  package) read them labelled by source. Message ids and times are stored only when Claude Code shows
+  them; the Claude Code session id is kept when Claude Code provides it.
+- **A changed requirement is a revision.** `T revise` records new criteria from your recorded words,
+  keeps the old ones, supersedes the attempt in flight (late results are ignored, a go given before is
+  void) and never resets a budget. A clarification that leaves the criteria as they are restarts
+  nothing; done work is reused, or changed by a follow-up task.
+- **The Builder verifies first.** Each task has a verification profile: `none`, `targeted`, `tdd` (tests
+  first, for business logic, endpoints, auth, payments, calculations, state changes, important bug
+  fixes) or `strict`; never for documentation, disposable helpers or trivial non-functional changes.
+  Tests run only with an authority for them (your words or the project's rules) and never with
+  installed extras. Test-first means at least one test fails for the missing behaviour before the
+  change; regression tests may already pass. The Builder corrects routine failures itself, at most 0,
+  2 or 3 times per attempt (fast, standard, strict), inside its one run, and records the runs; the
+  limit is checked afterwards from that record, since nothing can interrupt a running agent except its
+  turn limit. The Judge sees the record as the Builder's evidence, beside the checks the Concierge ran
+  independently.
+- **Structured, two-stage review.** The Judge writes findings with a category, severity and a required
+  fix; an optional improvement, a preference, formatting or an unconfirmed doubt never blocks. For a
+  specific concern it may read the Builder's recorded report in the same run, and says so.
+- **Disputes end.** After a second rejection the Concierge records a Review Arbitration: retry only for
+  a requirement still unmet with a different approach and budget left, one fresh blind review at most
+  when every blocking point looks invalid, otherwise stop and report, block, or ask you. Nothing
+  approves work but the Judge.
+- **Checks on the Concierge.** `T audit` checks the ledger's facts (duplicates, unapplied changes,
+  superseded agents, due arbitrations); the Observer reviews the Concierge's decisions only when the
+  risk or a dispute justifies it, never in fast mode.
+
+| Ask | Runs |
+|---|---|
+| "why do reviews keep failing here?" | `Q analytics` (last 10 days; `--days N`, `--since`, `--json`, `--record`) |
+| "simplify our instructions" | `Q distill`, then the `managing-skills` review |
+
+`Q` is `python3 -I -B "[plugin folder]/lib/agentcore_quality.py"`. Analytics read only this project's
+own Concierge ledgers and say which values are measured, which were reported by agents and which are
+not available; distillation reads only this project's instruction files, writes nothing, and lists
+hard invariants (secrets, permissions, approvals, isolation, read-only roles, budgets, evidence,
+production operations) as KEEP. Both run on request, never after every task. Example output on a
+synthetic project: [CHANGELOG.md](CHANGELOG.md), 0.6.0.
+
+Fast mode stays as light as before: no intent record unless you correct something, profile `none` or
+`targeted`, no internal retry, no arbitration (one attempt) and no Observer.
 
 ## Projects: knowledge, initialisation and learning
 
@@ -416,6 +473,17 @@ Then restart Claude Code (running sessions keep the old version). For a local-co
 replace the folder's contents with the new version first. Runtime state in the AgentCore runtime
 directory and every project's own `CLAUDE.md` and `.claude/` are kept across updates.
 
+From 0.5.0 to 0.6.0: nothing to migrate and nothing is created in your projects; no file in the
+runtime directory is rewritten. Open Concierge sessions continue: their tasks are on requirement
+revision 1 with no verification profile (they behave as before), the original request in
+`session.json` is U0 and `intent.jsonl` appears with the first recorded user message, earlier Judge
+reports without `FINDING:` lines remain valid, and their arbitration rule applies only to rejections
+recorded from now on in the usual way (a task rejected twice before the update needs an arbitration
+before a retry). Closed sessions are only read (by `Q analytics`). Budgets in an existing
+`budget.json` get the mode's default internal verification cycles. Knowledge databases and learning
+candidates are kept; the four new candidate kinds are additions. Restart Claude Code to load the new
+agent and skill text.
+
 From 0.4.0 to 0.5.0: nothing to migrate and nothing is created in your projects. Learning candidates
 recorded by 0.2.0 or 0.4.0 are kept and keep their ids; a repeat of one now counts as the same
 candidate. The first `K` command in a project builds its index in the runtime directory. Running
@@ -543,6 +611,17 @@ suite.
     something reusable. A fast task runs no `K context`.
 13. **Batch review**: after a few candidates exist, "what have we learned?". Expect `K proposals`, one
     short list for you, and no change before you accept.
+14. **Correction mid-task** (standard mode): while the Builder works, change a requirement ("make it
+    say hello there instead"). Expect `T intent add --kind change`, `T revise`, the running agent
+    stopped (or reported as not stopped), its late result ignored as STALE, and the new attempt's brief
+    showing your words verbatim.
+15. **Test-first task** (a project with a declared test command and tests allowed): "fix the discount
+    rounding bug in the cart". Expect `--verify tdd` with a reason, a `verification-1.md` with runs
+    before and after, the test command registered as a check, and `T summary` showing the sequence
+    `complete` before the report says TDD.
+16. **Disputed review**: a task whose Judge raises only a cosmetic point twice. Expect the ledger to
+    refuse that point as blocking, or, after two rejections, an arbitration that stops or orders one
+    fresh review, and no third implementation cycle.
 
 ## Coming from 0.1.0
 
@@ -561,7 +640,7 @@ claude plugin validate .
 ```
 
 Run from this folder. Exit code 0 is a pass (warnings allowed); `--strict` treats warnings as errors.
-The deterministic test suite (standard library only, about a minute, no agents or network):
+The deterministic test suite (standard library only, a few minutes, no agents or network):
 
 ```
 python3 -B tests/test_agentcore.py

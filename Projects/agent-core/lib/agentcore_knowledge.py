@@ -736,7 +736,8 @@ def discovery_settings(pl):
 # ---------- building the index ----------
 
 def candidate_type(kind):
-    return {"bug": "problem", "solution": "solution", "config": "problem"}.get(kind, "candidate")
+    return {"bug": "problem", "solution": "solution", "config": "problem", "misunderstanding": "problem",
+            "review-finding": "problem", "orchestration": "problem", "verification": "solution"}.get(kind, "candidate")
 
 
 def build(pl, files, truncated, disc, acc):

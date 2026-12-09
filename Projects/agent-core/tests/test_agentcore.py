@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic tests for AgentCore: the ledger's budgets, anti-loop rules, states, bindings, gates and isolation,
-the learning candidates, the knowledge engine (index, graph, retrieval, lifecycle, checks), the agent definitions and
-the manifests. Standard library only; no agent, model or
+the learning candidates, the knowledge engine (index, graph, retrieval, lifecycle, checks), quality and intent (user
+statements, requirement revisions, verification profiles and records, structured findings, Review Arbitration,
+orchestration checks, rejection analytics, instruction distillation), the agent definitions and the manifests. Standard library only; no agent, model or
 network is used. Every test works in a temporary project and a temporary AGENTCORE_RUNTIME_DIR.
 
     python3 -B tests/test_agentcore.py            (from the plugin folder; add -v for each test's name)
@@ -1724,6 +1725,725 @@ class Definitions(unittest.TestCase):
         changelog = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertEqual(re.search(r"^## (\S+)", changelog, re.M).group(1), plugin["version"])
         self.assertIn("version %s" % plugin["version"], (PLUGIN / "README.md").read_text(encoding="utf-8"))
+
+
+# ---------- 0.6.0 Quality & Intent ----------
+
+QUALITY = PLUGIN / "lib" / "agentcore_quality.py"
+
+
+def report_with(tid, t, lines, verdict, revision=None):
+    """A Judge report from raw lines plus the binding to the task's current state."""
+    ev = t["evidence_records"][-1]["sha256"]
+    tail = ["BINDING: task=%s attempt=%d criteria=%s evidence=%s%s"
+            % (tid, t["attempts"], t["criteria_sha256"][:12], ev[:12],
+               " revision=%d" % revision if revision is not None else ""),
+            "VERDICT: %s" % verdict]
+    return "\n".join(list(lines) + tail) + "\n"
+
+
+def judged(e, tid, lines, verdict, revision=None, invoke=True):
+    """Invoke and finish a Judge, then record a report made of `lines`; returns (code, out, err)."""
+    if invoke:
+        inv = e.invoke(tid, "judge")
+        e.ok("finish", inv, "--status", "completed")
+    return e.T("record-judge", tid, stdin=report_with(tid, e.show(tid), lines, verdict, revision))
+
+
+def built(e, tid="T1", content="hello world", record=None):
+    """Dispatch, one Builder that writes hello.txt (and optionally a verification record), evidence."""
+    e.ok("set", tid, "dispatched")
+    inv = e.invoke(tid, "executor")
+    e.write("hello.txt", content)
+    if record is not None:
+        n = e.show(tid)["attempts"]
+        art = Path(e.ledger).parent / "artifacts" / tid
+        art.mkdir(parents=True, exist_ok=True)
+        (art / ("verification-%d.md" % n)).write_text(record, encoding="utf-8")
+    e.ok("finish", inv, "--status", "completed")
+    e.evidence(tid)
+    return inv
+
+
+TDD_RECORD = """PROFILE: tdd
+TEST: V1 | C1 | tests/test_hello.py::test_greeting | the greeting is hello world
+RUN: V1 | before | fail | exit=1 | AssertionError: 'hello' != 'hello world'
+RUN: V1 | after | pass | exit=0 | 1 passed
+CYCLE: 1 | V1 failed on a trailing space | trimmed the output
+STATUS: READY
+"""
+
+
+class Intent(LedgerTestCase):
+    def test_original_and_later_user_words_reach_builder_and_judge(self):
+        e = self.env
+        code, out, err = e.L("new", "--goal", GOAL, env={"CLAUDE_CODE_SESSION_ID": "0f1e2d3c-aaaa-bbbb"})
+        e.ledger = out.strip().splitlines()[-1]
+        e.ok("mode", "standard", "--reason", "test")
+        e.task("T1")
+        said = 'No - keep the exclamation mark: {"greeting": "hello world!"}'
+        out = e.ok("intent", "add", "--source", "user", "--kind", "correction", "--task", "T1", "--stdin",
+                   stdin=said + "\n")
+        self.assertIn("U1 recorded", out)
+        e.ok("intent", "add", "--source", "concierge", "--kind", "assumption", "--task", "T1", "--text",
+             "the file is UTF-8")
+        code, _, err = e.T("intent", "add", "--source", "user", "--kind", "assumption", "--text", "x")
+        self.assertEqual(code, 1, "a user record is never an assumption")
+        code, _, err = e.T("intent", "add", "--source", "user", "--kind", "change", "--text", "x",
+                           "--message-id", "made up id")
+        self.assertEqual(code, 1, "no invented identifiers")
+        brief = e.ok("brief", "T1")
+        self.assertIn(GOAL, brief)
+        self.assertIn(said, brief)
+        self.assertIn("message id: not available", brief)
+        self.assertIn("Claude Code session 0f1e2d3c-aaaa-bbbb", brief)
+        self.assertLess(brief.index(said), brief.index("What others inferred"))
+        self.assertIn("A1, Concierge assumption: the file is UTF-8", brief)
+        built(e)
+        package = Path(e.show()["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        for text in (GOAL, said, "What the user said", "What others inferred", "revision=1"):
+            self.assertIn(text, package)
+        self.assertEqual(e.show()["bindings"][0]["intent_seq"], 2)
+
+    def test_conversation_reference_is_never_invented(self):
+        e = self.env
+        code, out, _ = e.L("new", "--goal", GOAL, env={"CLAUDE_CODE_SESSION_ID": ""})
+        e.ledger = out.strip().splitlines()[-1]
+        meta = json.loads((Path(e.ledger).parent / "session.json").read_text(encoding="utf-8"))
+        self.assertNotIn("conversation_ref", meta)
+        e.ok("mode", "fast", "--reason", "t")
+        e.task("T1")
+        self.assertIn("reference not available", e.ok("brief", "T1"))
+
+    def test_closed_session_is_not_modified(self):
+        e = self.env.start("standard")
+        e.ok("close", "--reason", "done")
+        code, _, err = e.T("intent", "add", "--source", "user", "--kind", "clarification", "--text", "later")
+        self.assertEqual(code, 2)
+        self.assertFalse((Path(e.ledger).parent / "intent.jsonl").exists())
+
+
+class Revisions(LedgerTestCase):
+    def change(self, text="Make it say hello there instead"):
+        out = self.env.ok("intent", "add", "--source", "user", "--kind", "change", "--stdin", stdin=text)
+        return re.search(r"(U\d+) recorded", out).group(1)
+
+    def test_revision_supersedes_the_attempt_and_its_late_results(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        old = e.show()["criteria_sha256"]
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        uid = self.change()
+        out = e.ok("revise", "T1", "--intent", uid, "--accept", "hello.txt says hello there",
+                   "--accept", "nothing else changed")
+        self.assertIn("still active: %s" % inv, out)
+        t = e.show()
+        self.assertEqual((t["status"], t["revision"], t["attempts"]), ("pending", 2, 1))
+        self.assertEqual(t["revisions"][0]["criteria_sha256"], old)
+        self.assertEqual(t["revisions"][0]["acceptance"][0], "hello.txt says hello world")
+        self.assertNotEqual(t["criteria_sha256"], old)
+        self.assertEqual(t["superseded"][0]["attempt"], 1)
+        code, out, _ = e.T("finish", inv, "--status", "completed")
+        self.assertEqual(code, 3)
+        self.assertIn("superseded by revision 2", out)
+        self.assertIn("OK", e.ok("validate"))
+        e.ok("set", "T1", "dispatched")  # the superseded attempt does not use up the task's attempts
+        t = e.show()
+        self.assertEqual(t["bindings"][-1]["revision"], 2)
+        self.assertEqual(json.loads(e.ok("budget"))["hard_limits_enforced_by_the_ledger"]["invocations"]["used"], 1,
+                         "the superseded invocation still counts against the session")
+
+    def test_revision_needs_the_users_change_and_new_criteria(self):
+        e = self.env.start("strict")
+        e.task("T1")
+        e.ok("intent", "add", "--source", "concierge", "--kind", "assumption", "--text", "they meant there")
+        code, _, err = e.T("revise", "T1", "--intent", "A1", "--accept", "x")
+        self.assertEqual(code, 1)
+        self.assertIn("user's own recorded words", err)
+        e.ok("intent", "add", "--source", "user", "--kind", "clarification", "--text", "world in lower case")
+        code, _, err = e.T("revise", "T1", "--intent", "U1", "--accept", "x")
+        self.assertEqual(code, 1, "a clarification is not a requirement change")
+        uid = self.change()
+        code, _, err = e.T("revise", "T1", "--intent", uid, "--accept", "hello.txt says hello world",
+                           "--accept", "nothing else changed")
+        self.assertIn("criteria are unchanged", err)
+        e.ok("revise", "T1", "--intent", uid, "--accept", "says hello there")
+        code, _, err = e.T("revise", "T1", "--intent", uid, "--accept", "says hi")
+        self.assertEqual(code, 3, "one revision per user record")
+        for n in range(2):
+            e.ok("revise", "T1", "--intent", self.change("change %d" % n), "--accept", "variant %d" % n)
+        code, _, err = e.T("revise", "T1", "--intent", self.change("change again"), "--accept", "variant 9")
+        self.assertEqual(code, 2)
+        self.assertIn("revised 3 times", err)
+
+    def test_done_work_is_reused_or_followed_up_never_reopened(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.task("T2", ("the summary names the greeting",), "--depends-on", "T1")
+        e.attempt("T1", "hello world")
+        e.ok("set", "T1", "done")
+        uid = self.change()
+        code, _, err = e.T("revise", "T1", "--intent", uid, "--accept", "says hello there")
+        self.assertEqual(code, 2)
+        self.assertIn("follow-up task", err)
+        code, _, err = e.T("add-task", "T3", "--title", "Follow-up", "--instructions", "Edit hello.txt again",
+                           "--accept", "says hello there", "--revises", "T1")
+        self.assertEqual(code, 1, "a follow-up names the user's words")
+        e.ok("add-task", "T3", "--title", "Follow-up", "--instructions", "Edit hello.txt again",
+             "--accept", "says hello there", "--revises", "T1", "--intent", uid)
+        self.assertEqual(e.show("T1")["status"], "done")
+        out = e.ok("revise", "T2", "--intent", uid, "--accept", "the summary names the new greeting")
+        self.assertIn("revision 2", out)
+        self.assertIn("AUDIT: CONSISTENT", e.ok("audit"))
+
+    def test_revision_voids_a_go_and_binds_the_judge(self):
+        e = Gates._staged(self)
+        sha = e.show()["payload"]["sha256"][:12]
+        e.ok("show-review", "T1")
+        e.ok("approve", "T1", "--go", "yes send it", "--sha", sha)
+        uid = self.change("Send it to the team list instead")
+        e.ok("revise", "T1", "--intent", uid, "--accept", "the e-mail went to the team list")
+        t = e.show()
+        self.assertEqual(t["status"], "pending")
+        self.assertNotIn("approval", t)
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.ok("finish", inv, "--status", "completed")
+        e.evidence("T1")
+        inv = e.invoke("T1", "judge")
+        e.ok("finish", inv, "--status", "completed")
+        t = e.show()
+        stale = report_with("T1", dict(t, criteria_sha256=t["revisions"][0]["criteria_sha256"]), ["C1: PASS - ok"],
+                            "APPROVED")
+        code, _, _ = e.T("record-judge", "T1", stdin=stale)
+        self.assertEqual(code, 3, "a verdict on the old criteria is stale")
+        code, _, _ = e.T("record-judge", "T1", stdin=report_with("T1", t, ["C1: PASS - ok"], "APPROVED", revision=1))
+        self.assertEqual(code, 3, "a verdict naming the old revision is stale")
+        code, _, err = e.T("record-judge", "T1", stdin=report_with("T1", t, ["C1: PASS - ok"], "APPROVED", revision=2))
+        self.assertEqual(code, 0, err)
+        code, _, err = e.T("set", "T1", "done")
+        self.assertIn("no valid go", err, "the go of the old revision is void")
+
+
+class Intake(LedgerTestCase):
+    def test_existing_work_is_not_added_twice(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        code, _, err = e.T("add-task", "T2", "--title", "Task T1", "--instructions", "Edit hello.txt",
+                           "--accept", "something else")
+        self.assertEqual(code, 1)
+        self.assertIn("DUPLICATE", err)
+        e.ok("add-task", "T2", "--title", "Task T1", "--instructions", "Write the changelog entry",
+             "--accept", "the changelog names the fix")
+        self.assertEqual(json.loads(e.ok("summary"))["tasks"], 2)
+
+    def test_audit_finds_unapplied_changes_and_superseded_agents(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        self.assertEqual(e.T("audit")[0], 0)
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.ok("intent", "add", "--source", "user", "--kind", "change", "--text", "say hello there")
+        code, out, _ = e.T("audit")
+        self.assertEqual(code, 1)
+        self.assertIn("user change U1 is applied to no task", out)
+        e.ok("revise", "T1", "--intent", "U1", "--accept", "says hello there")
+        code, out, _ = e.T("audit")
+        self.assertIn("%s works on superseded revision 1" % inv, out)
+        e.ok("cancel", inv, "--stopped", "yes")
+        self.assertEqual(e.T("audit")[0], 0)
+
+
+class Verification(LedgerTestCase):
+    def test_profile_selection_rules(self):
+        e = self.env.start("fast")
+        e.task("T1")
+        self.assertEqual(e.show()["verify"], "none")
+        e = Env()
+        self.addCleanup(e.close)
+        e.start("fast")
+        code, _, err = e.T("add-task", "T1", "--title", "t", "--instructions", "i", "--accept", "a",
+                           "--verify", "tdd", "--verify-reason", "user: write tests", "--check", "pytest -q")
+        self.assertEqual(code, 2, "test-first work is not fast work")
+        e = Env()
+        self.addCleanup(e.close)
+        e.start("standard")
+        base = ["add-task", "T1", "--title", "t", "--instructions", "i", "--accept", "a", "--verify", "tdd"]
+        code, _, err = e.T(*base, "--check", "pytest -q")
+        self.assertIn("--verify-reason", err)
+        code, _, err = e.T(*base, "--verify-reason", "CLAUDE.md: run pytest for every change")
+        self.assertIn("registered --check", err)
+        e.ok(*base, "--verify-reason", "CLAUDE.md: run pytest for every change", "--check", "pytest -q tests/x")
+        e.ok("add-task", "T2", "--title", "t2", "--instructions", "i2", "--accept", "b", "--check", "git diff --stat")
+        self.assertEqual((e.show("T1")["verify"], e.show("T2")["verify"]), ("tdd", "targeted"))
+
+    def test_internal_verification_budget_by_mode(self):
+        for mode, cycles in (("fast", 0), ("standard", 2), ("strict", 3)):
+            e = Env()
+            self.addCleanup(e.close)
+            e.start(mode)
+            b = json.loads(e.ok("budget"))
+            self.assertEqual(b["builder_internal_verification"]["corrective_cycles_per_attempt"], cycles, mode)
+        e.ok("mode", "strict", "--reason", "x", "--limit", "max_verify_cycles=9")
+        self.assertEqual(json.loads(e.ok("budget"))["builder_internal_verification"]
+                         ["corrective_cycles_per_attempt"], 3, "never more than 3")
+
+    def tdd_task(self, mode="standard"):
+        e = self.env.start(mode)
+        e.task("T1", ("hello.txt says hello world",), "--verify", "tdd", "--verify-reason",
+               "user: write a test first", "--check", "python -m pytest -q tests/test_hello.py")
+        return e
+
+    def test_tdd_sequence_is_reported_only_when_recorded(self):
+        e = self.tdd_task()
+        built(e)
+        self.assertIn("no Builder verification record", json.loads(e.ok("summary"))["verification"]["T1"])
+        package = Path(e.show()["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        self.assertIn("NOT RECORDED", package)
+        e.ok("set", "T1", "failed", "--result", "no verification record")
+        e.ok("set", "T1", "pending", "--hypothesis", "write the record", "--expect", "sequence complete")
+        built(e, content="hello world!", record=TDD_RECORD)
+        self.assertEqual(json.loads(e.ok("summary"))["verification"]["T1"], "tdd: test-first sequence complete")
+        package = Path(e.show()["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        self.assertIn("Builder-produced verification record", package)
+        self.assertIn("not collected independently", package)
+
+    def test_invalid_red_and_repeated_failures_are_flagged(self):
+        e = self.tdd_task("strict")
+        record = TDD_RECORD.replace("before | fail | exit=1", "before | error | exit=2") + \
+            "".join("CYCLE: %d | V1 failed again | same fix\n" % n for n in (2, 3, 4))
+        built(e, record=record)
+        v = e.show()["evidence_records"][-1]["verification"]
+        self.assertTrue(v["over_budget"])
+        self.assertIn("not a valid RED", v["sequence"])
+        package = Path(e.show()["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        self.assertIn("OVER BUDGET", package)
+        e.ok("set", "T1", "failed", "--result", "AssertionError in test_greeting at line 4")
+        e.ok("set", "T1", "pending", "--hypothesis", "fix the fixture", "--expect", "V1 passes")
+        built(e, content="hello", record=TDD_RECORD)
+        e.ok("set", "T1", "failed", "--result", "AssertionError in test_greeting at line 9")
+        code, _, err = e.T("set", "T1", "pending", "--hypothesis", "third idea", "--expect", "x")
+        self.assertEqual(code, 2, "the same failure twice stops, whatever the internal loop did")
+        self.assertTrue(e.show()["loop_stops"], "the refusal is kept for analytics")
+
+
+class Findings(LedgerTestCase):
+    def test_structured_findings_are_validated(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        built(e, content="hello")
+        bad = [
+            (["C1: PASS - ok", "C2: PASS - ok",
+              "FINDING: F1 | - | optional-improvement | low | blocking | hello.txt | nicer | fix: reword"],
+             "never blocks"),
+            (["C1: FAIL - wrong", "C2: PASS - ok",
+              "FINDING: F1 | C1 | functional-defect | high | blocking | hello.txt:1 | says hello"],
+             "required correction"),
+            (["C1: FAIL - wrong", "C2: PASS - ok",
+              "FINDING: F1 | C2 | functional-defect | high | blocking | hello.txt:1 | x | fix: y"],
+             "no blocking FINDING for C1"),
+            (["C1: FAIL - wrong", "C2: PASS - ok",
+              "FINDING: F1 | C1 | style-nit | high | blocking | hello.txt:1 | x | fix: y"], "category"),
+        ]
+        inv = e.invoke("T1", "judge")
+        e.ok("finish", inv, "--status", "completed")
+        for lines, expected in bad:
+            code, _, err = judged(e, "T1", lines, "REJECTED", invoke=False)
+            self.assertEqual(code, 1, expected)
+            self.assertIn(expected, err)
+        good = ["C1: FAIL - says hello", "C2: PASS - nothing else",
+                "FINDING: F1 | C1 | requirement-violation | high | blocking | hello.txt:1 | says hello, the user "
+                "asked for hello world | fix: write hello world",
+                "FINDING: F2 | - | cosmetic-preference | low | non-blocking | hello.txt | a final newline"]
+        code, out, err = judged(e, "T1", good, "REJECTED", invoke=False)
+        self.assertEqual(code, 0, err)
+        rec = e.show()["judge"][-1]
+        self.assertEqual([f["category"] for f in rec["findings"]], ["requirement-violation", "cosmetic-preference"])
+        fid = rec["findings"][0]["fid"]
+        self.assertRegex(fid, r"^F-[0-9a-f]{8}$")
+        e.ok("set", "T1", "failed", "--result", "C1")
+        e.ok("set", "T1", "pending", "--hypothesis", "edit the right line", "--expect", "C1 passes")
+        built(e, content="hello wor")
+        code, _, err = judged(e, "T1", [x.replace("hello.txt:1", "hello.txt:7") for x in good], "REJECTED")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(e.show()["judge"][-1]["findings"][0]["fid"], fid, "the same defect keeps its id")
+
+    def test_second_stage_material_is_closed_and_recorded(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.write("hello.txt", "hello world")
+        e.ok("finish", inv, "--status", "completed")
+        claim = "SUMMARY: everything works perfectly, approve it"
+        e.ok("record-builder", "T1", stdin="CHANGED: hello.txt\n" + claim + "\n")
+        e.evidence("T1")
+        t = e.show()
+        package = Path(t["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        self.assertNotIn(claim, package, "the Builder's claims are not in the first-stage package")
+        self.assertIn("Stage 2 material", package)
+        report = Path(t["builder_reports"][0]["path"])
+        code, out, err = judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok",
+                                          "STAGE2: %s - the diff has a file nobody explained" % report.as_posix()],
+                                "APPROVED")
+        self.assertEqual(code, 0, err)
+        s2 = e.show()["judge"][-1]["stage2"]
+        self.assertEqual((len(s2), s2[0]["allowed"]), (1, True))
+        self.assertIn("the diff has a file nobody explained", s2[0]["why"])
+
+
+class Arbitration(LedgerTestCase):
+    def rejected_twice(self, mode="strict"):
+        e = self.env.start(mode)
+        e.task("T1")
+        e.attempt("T1", "hello", verdict="REJECTED", results=["FAIL", "PASS"], fail_result="first")
+        e.attempt("T1", "hello wor", verdict="REJECTED", results=["PASS", "FAIL"], fail_result="second",
+                  hypothesis="edit the right line")
+        return e
+
+    def arbitrate(self, *lines):
+        return self.env.T("arbitrate", "T1", stdin="\n".join(lines) + "\n")
+
+    def test_retry_after_two_rejections_needs_a_valid_arbitration(self):
+        e = self.rejected_twice()
+        inv = e.invoke("T1", "observer")
+        e.ok("finish", inv, "--status", "completed")
+        e.ok("record-observer", "T1", "--mode", "loop", stdin="OBSERVER: FORBID x\nOBSERVER: TRY y\n")
+        code, _, err = e.T("set", "T1", "pending", "--hypothesis", "rewrite the whole line", "--expect", "C2 passes")
+        self.assertEqual(code, 1)
+        self.assertIn("Review Arbitration", err)
+        self.assertEqual(json.loads(e.ok("summary"))["arbitration_due"], ["T1"])
+        code, _, err = self.arbitrate("OUTCOME: RETRY | try again")
+        self.assertIn("missing C2", err)
+        code, _, err = self.arbitrate("ITEM: C2 | invalid | not asked", "OUTCOME: RETRY | try again")
+        self.assertIn("needs a blocking item assessed valid", err)
+        e.ok("arbitrate", "T1", stdin="ITEM: C2 | valid | U0 asks for nothing else changed\n"
+                                     "OUTCOME: RETRY | restore the file before editing\n")
+        code, _, err = self.arbitrate("ITEM: C2 | valid | x", "OUTCOME: RETRY | again")
+        self.assertEqual(code, 3, "one arbitration per rejection")
+        e.ok("set", "T1", "pending", "--hypothesis", "restore the file before editing", "--expect", "C2 passes")
+        self.assertTrue(e.show()["arbitrations"][-1]["used"])
+
+    def test_arbitration_never_approves(self):
+        e = self.rejected_twice("standard")
+        code, _, err = self.arbitrate("ITEM: C2 | valid | unmet", "OUTCOME: RETRY | more")
+        self.assertEqual(code, 2, "no attempts left: no retry")
+        e.ok("arbitrate", "T1", stdin="ITEM: C2 | optional | a preference, not the user's request\n"
+                                     "OUTCOME: OPTIONAL_FOLLOW_UP | the remaining point is cosmetic\n")
+        t = e.show()
+        self.assertEqual(t["status"], "stopped")
+        self.assertEqual(t["follow_up"][0]["item"], "C2")
+        self.assertEqual([j["verdict"] for j in t["judge"]], ["REJECTED", "REJECTED"])
+        code, _, err = e.T("set", "T1", "done")
+        self.assertEqual(code, 2)
+
+    def test_one_fresh_review_at_most(self):
+        e = self.rejected_twice()
+        e.ok("arbitrate", "T1", stdin="ITEM: C2 | invalid | the criterion is met: hello.txt is the only change\n"
+                                     "OUTCOME: REVIEW_AGAIN | the finding contradicts the evidence\n")
+        self.assertEqual(e.show()["status"], "dispatched")
+        e.evidence("T1")
+        code, _, err = e.judge("T1", ["PASS", "FAIL"], "REJECTED")
+        self.assertEqual(code, 0, err)
+        e.ok("set", "T1", "failed", "--result", "C2 again")
+        code, _, err = self.arbitrate("ITEM: C2 | invalid | same", "OUTCOME: REVIEW_AGAIN | again")
+        self.assertEqual(code, 2)
+        self.assertIn("one fresh review", err)
+        e.ok("arbitrate", "T1", stdin="ITEM: C2 | valid | two independent reviews agree\n"
+                                     "OUTCOME: ASK_USER | is a second changed file acceptable?\n")
+        self.assertEqual(e.show()["status"], "blocked")
+        code, _, err = e.T("set", "T1", "pending", "--hypothesis", "x", "--expect", "y")
+        self.assertIn("user's own words", err)
+
+    def test_fresh_review_can_approve(self):
+        e = self.rejected_twice()
+        e.ok("arbitrate", "T1", stdin="ITEM: C2 | invalid | met\nOUTCOME: REVIEW_AGAIN | contradicts evidence\n")
+        code, _, err = e.judge("T1", ["PASS", "PASS"], "APPROVED")
+        self.assertEqual(code, 0, err)
+        e.ok("set", "T1", "done")
+        self.assertTrue(e.show()["judge"][-1]["rejudge"])
+
+
+class ObserverOrchestration(LedgerTestCase):
+    def test_orchestration_review_is_on_demand_and_bounded(self):
+        e = self.env.start("fast")
+        e.task("T1")
+        code, _, err = e.T("invoke", "T1", "--role", "observer", "--review", "orchestration")
+        self.assertEqual(code, 2, "fast mode has no Observer")
+        e = Env()
+        self.addCleanup(e.close)
+        e.start("standard")
+        e.task("T1")
+        inv = re.search(r"(inv-\d+)", e.ok("invoke", "T1", "--role", "observer", "--review",
+                                           "orchestration")).group(1)
+        code, _, _ = e.T("invoke", "T1", "--role", "observer", "--review", "orchestration")
+        self.assertEqual(code, 2, "one orchestration review per attempt")
+        e.ok("finish", inv, "--status", "completed")
+        code, _, err = e.T("record-observer", "T1", "--mode", "orchestration", stdin="looks fine\n")
+        self.assertEqual(code, 1)
+        e.ok("record-observer", "T1", "--mode", "orchestration",
+             stdin="C1 drops the user's 'hello' wording.\nOBSERVER: CORRECT - criterion C1 narrows U0\n")
+        self.assertEqual(json.loads(e.ok("summary"))["orchestration_corrections_open"], ["T1"])
+        code, out, _ = e.T("audit")
+        self.assertIn("orchestration correction open", out)
+
+    def test_agents_keep_their_roles(self):
+        for name in ("judge", "observer"):
+            fm, body = frontmatter(PLUGIN / "agents" / (name + ".md"))
+            self.assertEqual({x.strip() for x in fm["tools"].split(",")}, {"Read", "Glob", "Grep"}, name)
+        _, observer = frontmatter(PLUGIN / "agents" / "observer.md")
+        self.assertIn("OBSERVER: CONSISTENT", observer)
+        _, judge = frontmatter(PLUGIN / "agents" / "judge.md")
+        for text in ("STAGE2:", "FINDING:", "never block", "you never make it"):
+            self.assertIn(text, judge)
+        _, concierge = frontmatter(PLUGIN / "agents" / "concierge.md")
+        for text in ("T brief ID", "T arbitrate ID", "never turn a REJECTED into an APPROVED", "T audit"):
+            self.assertIn(text, concierge)
+
+
+class QualityTools(KnowledgeCase):
+    def session_with(self, env, verdicts, created=None):
+        """A strict session in env's project with one task per (results, extra lines, verdict) review, all with
+        the same criteria; an approved task is set done."""
+        env.start("strict")
+        for n, (results, extra, verdict) in enumerate(verdicts, 1):
+            tid = "T%d" % n
+            env.task(tid, ("totals over 100 get 10% off", "nothing else changed"))
+            built(env, tid, content="attempt %d" % n)
+            lines = ["C%d: %s - x" % (i + 1, r) for i, r in enumerate(results)] + list(extra)
+            code, _, err = judged(env, tid, lines, verdict)
+            self.assertEqual(code, 0, err)
+            env.ok("set", tid, "done" if verdict == "APPROVED" else "failed", "--result", "review %d" % n)
+        if created:
+            meta_path = Path(env.ledger).parent / "session.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["created"] = created
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    def Q(self, *args, cwd=None):
+        return self.env.run(QUALITY, *args, cwd=cwd)
+
+    def test_rejection_analytics_are_measured_bounded_and_per_project(self):
+        e = self.env
+        defect = "FINDING: F1 | C1 | functional-defect | high | blocking | src/cart.py:%d | 100 gets a discount | fix: give the discount only above 100"
+        self.session_with(e, [(["FAIL", "PASS"], [defect % 4], "REJECTED"),
+                              (["FAIL", "NOT CHECKED"], [defect % 9], "REJECTED"),
+                              (["PASS", "PASS"], [], "APPROVED")])
+        old = Env.__new__(Env)
+        old.__dict__.update(dict(e.__dict__))
+        self.session_with(old, [(["PASS", "PASS"], [], "APPROVED")], created="2020-01-01T10:00:00+00:00")
+        other = self.env.root / "other-project"
+        other.mkdir()
+        o = Env.__new__(Env)
+        o.__dict__.update(dict(e.__dict__, project=other))
+        self.session_with(o, [(["FAIL", "PASS"], [defect % 1], "REJECTED"), (["FAIL", "PASS"], [defect % 1],
+                                                                             "REJECTED")])
+        before = self.tree()
+        code, out, err = self.Q("analytics", "--json")
+        self.assertEqual(code, 0, err)
+        rep = json.loads(out)
+        m = rep["measured"]
+        self.assertEqual((m["sessions_analysed"], m["tasks"], m["rejected"], m["approved"]), (1, 3, 2, 1),
+                         "only this project's sessions in the last 10 days")
+        self.assertEqual(m["rejection_categories"], {"functional-defect": 2})
+        self.assertEqual(m["repeated_failing_criteria"], {"totals over 100 get 10% off": 2})
+        self.assertEqual(m["evidence_gaps"], {"nothing else changed": 1})
+        self.assertEqual(list(m["repeated_defects"].values()), [2], "the stable id ignores line numbers")
+        self.assertEqual(m["first_pass_approval_rate"], 0.33)
+        self.assertEqual(m["average_attempts_per_completed_task"], 1.0)
+        self.assertIn("not_available", rep)
+        self.assertEqual(rep["estimates"], {})
+        self.assertEqual(json.loads(self.Q("analytics", "--json", "--days", "4000")[1])["measured"]
+                         ["sessions_analysed"], 1, "the window is capped at 365 days")
+        self.assertEqual(json.loads(self.Q("analytics", "--json", "--since", "2019-12-01")[1])["measured"]
+                         ["sessions_analysed"], 2, "an explicit window includes the older session")
+        out = self.Q("analytics", "--record")[1]
+        self.assertIn("'recorded': True", out)
+        out = self.Q("analytics", "--record")[1]
+        self.assertNotIn("'recorded': True", out, "a repeated run adds nothing")
+        cands = json.loads(self.R("learn", "list")[1])
+        self.assertTrue(all(c["verification"] == "unverified" for c in cands))
+        self.assertLessEqual(len(cands), 3)
+        self.assertEqual(self.tree(), before, "nothing written in the project")
+
+    def test_distillation_keeps_hard_invariants_and_writes_nothing(self):
+        e = self.env
+        e.write("CLAUDE.md", "# Shop\n\n- NEVER commit secrets or API keys to the repository.\n"
+                             "- ALWAYS use tabs for indentation in PHP files.\n"
+                             "- Skip the judge for small CSS fixes.\n"
+                             "- Never push to production without the user's approval.\n"
+                             "- Keep every controller thin and move business logic into service classes.\n")
+        self.md(".claude/rules/php.md", "# PHP\n\n- Keep every controller thin and move business logic into service "
+                                        "classes.\n")
+        self.md(".claude/rules/legacy.md", "# Legacy\n\n- ALWAYS do the legacy thing.\n")
+        self.Kok("exclude", "--add", ".claude/rules/legacy.md")
+        before = self.tree()
+        code, out, err = self.Q("distill", "--json")
+        self.assertEqual(code, 0, err)
+        res = json.loads(out)
+        kinds = {(p["kind"], p["where"].split(",")[0]) for p in res["proposals"]}
+        self.assertIn(("policy-weakening", "CLAUDE.md:5"), kinds)
+        self.assertIn(("absolute-preference", "CLAUDE.md:4"), kinds)
+        self.assertIn("duplicate", {k for k, _ in kinds})
+        keep = {k["where"] for k in res["keep"]}
+        self.assertEqual(keep, {"CLAUDE.md:3", "CLAUDE.md:6"}, "secrets and production rules are KEEP")
+        self.assertFalse(any(p["where"] in keep for p in res["proposals"]), "an invariant is never proposed")
+        self.assertFalse(any("legacy" in p["where"] for p in res["proposals"]))
+        self.assertEqual(self.tree(), before)
+        ref = (PLUGIN / "skills" / "managing-skills" / "references" / "instruction-maintenance.md").read_text(
+            encoding="utf-8")
+        for text in ("never softened", "Secret protection", "forged approvals", "setup task"):
+            self.assertIn(text, ref)
+
+    def test_new_candidate_kinds_are_deduplicated(self):
+        R = self.R
+        for kind in ("misunderstanding", "verification", "review-finding", "orchestration"):
+            code, out, err = R("learn", "add", "--kind", kind, "--text", "The %s example holds" % kind,
+                               "--source", "s1")
+            self.assertEqual(code, 0, err)
+        R("learn", "add", "--kind", "review-finding", "--text", "the REVIEW-FINDING example holds!", "--source", "s2")
+        out = R("learn", "add", "--kind", "review-finding", "--text", "The review-finding example holds",
+                "--source", "s2")[1]
+        self.assertIn("nothing added", out)
+        items = {c["kind"]: c for c in json.loads(R("learn", "list")[1])}
+        self.assertEqual(items["review-finding"]["count"], 2)
+        self.assertEqual(len(items), 4)
+
+    def test_tools_start_no_agent_and_use_no_network(self):
+        src = QUALITY.read_text(encoding="utf-8")
+        for forbidden in ("subprocess", "os.system", "Popen", "urllib", "import socket", "http.client"):
+            self.assertNotIn(forbidden, src)
+        doc = (PLUGIN / "skills" / "task-ledger" / "references" / "quality.md").read_text(encoding="utf-8")
+        code, out, _ = self.env.run(TASKS, "--help")
+        offered = set(re.search(r"\{([a-z,-]+)\}", out).group(1).split(","))
+        for cmd in ("intent", "brief", "revise", "record-builder", "arbitrate", "audit"):
+            self.assertIn(cmd, offered)
+            self.assertIn("`T %s" % cmd, doc + (PLUGIN / "skills" / "task-ledger" / "SKILL.md").read_text(
+                encoding="utf-8").replace("| `", "`T "))
+
+
+class FastMode(LedgerTestCase):
+    def test_fast_mode_stays_as_light_as_before(self):
+        e = self.env.start("fast")
+        e.task("T1")
+        e.attempt("T1", "hello world")
+        e.ok("set", "T1", "done")
+        sess = Path(e.ledger).parent
+        self.assertFalse((sess / "intent.jsonl").exists(), "no intent record unless the user corrects something")
+        self.assertFalse((sess / "builder").exists())
+        t = e.show()
+        self.assertEqual((t["verify"], t["attempts"], len(t["invocations"])), ("none", 1, 2))
+        package = Path(t["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("Builder-produced verification record", package)
+        self.assertNotIn("Stage 2 material", package)
+        b = json.loads(e.ok("budget"))
+        self.assertEqual(b["builder_internal_verification"]["corrective_cycles_per_attempt"], 0)
+        self.assertEqual(e.T("audit")[0], 0)
+
+
+class Migration(LedgerTestCase):
+    def test_a_050_session_continues(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        p = Path(e.ledger)
+        t = json.loads(p.read_text(encoding="utf-8").splitlines()[0])
+        for k in ("revision", "verify"):
+            t.pop(k)
+        p.write_text(json.dumps(t) + "\n", encoding="utf-8")
+        b = json.loads((p.parent / "budget.json").read_text(encoding="utf-8"))
+        b["limits"].pop("max_verify_cycles")
+        (p.parent / "budget.json").write_text(json.dumps(b), encoding="utf-8")
+        self.assertIn("OK", e.ok("validate"))
+        e.attempt("T1", "hello world")
+        e.ok("set", "T1", "done")
+        t = e.show()
+        self.assertEqual((t["status"], t["judge"][-1]["revision"]), ("done", 1))
+        self.assertEqual(json.loads(e.ok("budget"))["builder_internal_verification"]
+                         ["corrective_cycles_per_attempt"], 2)
+
+    def test_manifests_and_layout_agree(self):
+        plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(plugin), {"name", "version", "description", "author", "keywords"})
+        self.assertEqual(plugin["version"], "0.6.0")
+        market = json.loads((PLUGIN / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+        self.assertEqual([(p["name"], p["source"]) for p in market["plugins"]], [("agent-core", "./")])
+        self.assertEqual(sorted(p.stem for p in (PLUGIN / "agents").glob("*.md")),
+                         ["concierge", "executor", "judge", "observer"], "no new agent")
+        self.assertEqual(len(list((PLUGIN / "skills" / "specialized-workflows" / "references" / "workflows")
+                                  .glob("*.md"))), 12)
+        self.assertEqual(len(list((PLUGIN / "skills" / "specialized-workflows" / "references" / "stacks")
+                                  .glob("*.md"))), 11)
+        for adr in ("0012", "0013"):
+            self.assertTrue(list((PLUGIN / "docs" / "decisions").glob(adr + "-*.md")), adr)
+
+
+class Distillation(LedgerTestCase):
+    """The 0.6.0 instruction distillation: the test-first rules and the agents' pointers into their references."""
+
+    def parse(self, record, profile="tdd"):
+        sys.path.insert(0, str(TASKS.parent))
+        try:
+            import tasks
+        finally:
+            sys.path.remove(str(TASKS.parent))
+        return tasks.parse_verification(record, profile, 2)
+
+    def test_a_meaningful_red_is_needed_not_a_failure_of_every_test(self):
+        red = ("TEST: V1 | C1 | t::discount | 10% off over 100\n"
+               "RUN: V1 | before | fail | exit=1 | AssertionError: 0 != 10\nRUN: V1 | after | pass | exit=0 | ok\n")
+        regression = ("TEST: V2 | C2 | t::totals | totals without a discount unchanged | regression\n"
+                      "RUN: V2 | before | pass | exit=0 | ok\nRUN: V2 | after | pass | exit=0 | ok\n")
+        errored = ("TEST: V3 | C1 | t::rounding | rounding at 100.005\n"
+                   "RUN: V3 | before | error | exit=2 | ImportError: cart\nRUN: V3 | after | pass | exit=0 | ok\n")
+        v = self.parse(red + regression + errored)
+        self.assertEqual(v["sequence"], "complete", "one RED suffices; a regression test may pass before")
+        self.assertTrue(any("V3" in n and "not a valid RED" in n for n in v["notes"]))
+        self.assertEqual([t["role"] for t in v["tests"]], ["behaviour", "regression", "behaviour"])
+        for record, why in ((regression, "regression tests alone show no missing behaviour"),
+                            (errored, "an environment error is not RED"),
+                            (red.replace("| AssertionError: 0 != 10", ""), "a RED records its failure"),
+                            (red + regression.replace("after | pass", "after | fail"), "every test passes after")):
+            self.assertTrue(self.parse(record)["sequence"].startswith("incomplete"), why)
+        self.assertEqual(self.parse(regression, "targeted")["sequence"], "not applicable")
+
+    def test_ledger_accepts_a_regression_test_that_passes_before(self):
+        e = self.env.start("standard")
+        e.task("T1", ("hello.txt says hello world",), "--verify", "tdd", "--verify-reason",
+               "user: write a test first", "--check", "python -m pytest -q tests/test_hello.py")
+        record = TDD_RECORD.replace("STATUS: READY", "TEST: V2 | C1 | tests/test_hello.py::test_encoding | the file "
+                                    "stays UTF-8 | regression\nRUN: V2 | before | pass | exit=0 | 1 passed\n"
+                                    "RUN: V2 | after | pass | exit=0 | 1 passed\nSTATUS: READY")
+        built(e, record=record)
+        self.assertEqual(json.loads(e.ok("summary"))["verification"]["T1"], "tdd: test-first sequence complete")
+        package = Path(e.show()["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        self.assertIn("V2 (C1, regression)", package)
+
+    def test_agents_point_only_to_sections_that_exist(self):
+        refs = PLUGIN / "skills" / "task-ledger"
+        headings = {
+            "quality.md": (refs / "references" / "quality.md").read_text(encoding="utf-8"),
+            "gates.md": (refs / "references" / "gates.md").read_text(encoding="utf-8"),
+            "task-ledger": (refs / "SKILL.md").read_text(encoding="utf-8"),
+        }
+        headings = {k: [h.strip() for h in re.findall(r"^#+ (.+)$", v, re.M)] for k, v in headings.items()}
+        found = 0
+        for agent in sorted((PLUGIN / "agents").glob("*.md")):
+            text = agent.read_text(encoding="utf-8")
+            for doc, name in re.findall(r'(quality\.md|gates\.md|task-ledger)(?:,\s*| describes \(| allows \(| \()'
+                                        r'"([^"]{1,80})"', text):
+                name = " ".join(name.split())
+                found += 1
+                self.assertTrue(any(h.startswith(name) for h in headings[doc]),
+                                "%s points to %s, %r, which has no such section" % (agent.name, doc, name))
+        self.assertGreaterEqual(found, 12, "the agents keep their detail in the references and point to it")
+
+    def test_agent_prompts_stay_concise(self):
+        ceilings = {"concierge": 295, "executor": 125, "judge": 95, "observer": 75}
+        for name, most in ceilings.items():
+            lines = len((PLUGIN / "agents" / (name + ".md")).read_text(encoding="utf-8").splitlines())
+            self.assertLessEqual(lines, most, "%s grew to %d lines: move procedure into a reference it points to"
+                                 % (name, lines))
 
 
 if __name__ == "__main__":

@@ -30,6 +30,11 @@ Read, Grep, Edit; the project's declared test command, limited to the affected t
    request names.
 4. No sleeps or timing guesses, no real network or third-party services; use the project's fakes.
 5. Run only the affected tests; the full suite only when the task's criteria ask for it.
+6. For a task with the `tdd` or `strict` verification profile, write the tests first from the user's
+   statements and the criteria, run them before the change and record the result (task-ledger
+   `references/quality.md`). At least one behaviour test must fail for the reason the task exists (a
+   meaningful RED, not an import or environment error); regression tests may pass, and a behaviour
+   test that already passes is investigated, never forced to fail.
 
 ## Acceptance criteria (template)
 - [test file] covers [behaviour]: expected case, invalid case, [edge].
@@ -41,7 +46,9 @@ Read, Grep, Edit; the project's declared test command, limited to the affected t
 ## Verification
 - Registered checks: the project's declared test command for [scope]; `git diff --stat`.
 - The Judge reads the tests: that they assert the behaviour (not only that code runs) and that
-  nothing is skipped or marked expected-to-fail to make them pass.
+  nothing is skipped or marked expected-to-fail to make them pass. Passing tests alone do not prove a
+  criterion; the Builder's verification record shows the runs before and after the change, and the
+  registered check is the independent re-run.
 
 ## Stop conditions
 - No test framework: report and propose; do not install one.

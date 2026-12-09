@@ -17,8 +17,9 @@ per specialization, no extra invocation and no separate budget.
 `"${CLAUDE_PLUGIN_ROOT}/skills/specialized-workflows/scripts/workflows.py"`). It writes nothing.
 
 1. A plain task (a typo, a one-line fix, a read-only question) needs no playbook. Stop here.
-2. `W detect` once per session: technologies and component folders (an application in `backend/`,
-   `apps/web/`, ...) from known configuration files, found by bounded discovery (depth 4, 500 folders,
+2. `W detect` once per session (the Concierge runs `K init` instead, which prints the same stack):
+   technologies and component folders (an application in `backend/`, `apps/web/`, ...) from known
+   configuration files, found by bounded discovery (depth 4, 500 folders,
    20000 entries, 20 components by default; dependency, build, cache, hidden, `.gitignore`d,
    Read-denied and excluded folders never entered, nothing read at all under a bare `Read` deny; never
    an unrestricted walk of the repository), the project's own skills and rules, and MCP server names

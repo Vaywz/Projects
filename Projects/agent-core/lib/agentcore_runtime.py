@@ -397,7 +397,10 @@ def session_or_new(ref, kind, cwd=None):
 # ---------- learning candidates ----------
 
 LEARN_KINDS = ("workflow", "bug", "correction", "missing-instruction", "outdated-skill", "overlap", "solution",
-               "decision", "config")
+               "decision", "config",
+               # 0.6.0 Quality & Intent: a verified requirement misunderstanding, a verification approach or test
+               # pattern that worked, a recurring Judge finding, an orchestration decision that proved wrong
+               "misunderstanding", "verification", "review-finding", "orchestration")
 LEARN_STATUS = ("verified", "adopted", "rejected", "deferred")
 LEARN_OPEN = ("open", "verified")  # still waiting for a managing-skills decision
 _SECRETISH = re.compile(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}"
