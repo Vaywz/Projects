@@ -23,6 +23,11 @@ Your whole report is recorded word for word and the Judge reads it. Keep it shor
 steps you cleared or blocked, the conditions, what you could not check, and the verdict lines exactly
 as below, each on its own line. Read only the targets that decide safety.
 
+When relevant to the plan or history you review, also name as findings: context bloat (whole
+documents or many knowledge records loaded for a small task), research repeated although a knowledge
+record the brief names answers it, knowledge or skill files created for a single task, and project
+instructions that conflict with each other or with the operating rules. You run only when dispatched.
+
 ## SAFETY (a plan is attached)
 
 - **Intent.** Every step serves this task. Flag steps that touch unrelated files, settings or data.

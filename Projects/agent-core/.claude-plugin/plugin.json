@@ -1,7 +1,7 @@
 {
   "name": "agent-core",
-  "version": "0.4.0",
-  "description": "AgentCore by HITEXIS for any project: outbound review and the user's go, inbound vetting, skill and hook governance with project learning, pull-request pushes for Claude configuration repositories, and the opt-in, bounded Concierge pipeline (concierge, executor, judge, observer) with fast, standard and strict modes, and on-demand specialized workflows (architecture, backend, frontend, UX/UI, database, QA, DevOps, security, performance, technical SEO, visual QA, optional Penpot).",
+  "version": "0.5.0",
+  "description": "AgentCore by HITEXIS for any project: outbound review and the user's go, inbound vetting, skill and hook governance with project learning, pull-request pushes for Claude configuration repositories, and the opt-in, bounded Concierge pipeline (concierge, executor, judge, observer) with fast, standard and strict modes, on-demand specialized workflows (architecture, backend, frontend, UX/UI, database, QA, DevOps, security, performance, technical SEO, visual QA, optional Penpot), and a deterministic per-project knowledge index for bounded context retrieval, stale and conflict checks and controlled skill evolution.",
   "author": { "name": "HITEXIS" },
-  "keywords": ["agentcore", "governance", "outbound-review", "vetting", "skills", "concierge", "workflows", "design"]
+  "keywords": ["agentcore", "governance", "outbound-review", "vetting", "skills", "concierge", "workflows", "design", "knowledge"]
 }

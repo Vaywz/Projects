@@ -14,9 +14,11 @@
 |---|---|---|
 | Core (this plugin) | Claude's plugin cache, read-only | the core's maintenance workflow and a versioned release (the plugin's CONTRIBUTING.md) |
 | Project extensions | the project's `CLAUDE.md` and `.claude/` | `managing-skills` in that project |
-| Runtime | the user's AgentCore runtime directory | the plugin's scripts |
+| Runtime | the user's AgentCore runtime directory: learning candidates, the knowledge index and profile, session state | the plugin's scripts |
 
-A plugin update replaces only the core. Project extensions and runtime state are never touched by it.
+A plugin update replaces only the core. Project extensions and runtime state are never touched by it
+(a new plugin version rebuilds the derived knowledge index on its next use; candidates and lifecycle
+decisions are kept). The knowledge layers in detail: [knowledge-engine.md](knowledge-engine.md).
 
 ## Where project knowledge goes
 
@@ -47,9 +49,11 @@ from another client or project goes in at all.
 
 1. Install the plugin (README, "Install") and start Claude in the project.
 2. Ask: "initialise AgentCore for this project". Through `managing-skills`:
-   - run `inventory.py` and read what the project already has;
-   - add the AgentCore line to `CLAUDE.md` (README, "Make the rules always-on in a project"), and the
-     project's own build and test commands if they are missing;
+   - run `K init` ([knowledge-engine.md](knowledge-engine.md), "Initialising a project"): a profile and
+     index in the runtime directory, nothing in the project; then `inventory.py` when a change follows;
+   - propose the AgentCore line for `CLAUDE.md` (README, "Make the rules always-on in a project"), and
+     the project's own build and test commands if they are missing; the index does not need a
+     `CLAUDE.md`, so add or create it only with the user's go;
    - create nothing else yet. Skills, rules and references come when real work shows they are needed.
 3. Commit the change as the project usually does (outbound review before any push).
 
@@ -57,9 +61,10 @@ from another client or project goes in at all.
 
 - During work, sessions record learning candidates; they never edit skills on the side.
 - Now and then (or when the user asks "what have we learned?"), review the candidates in one batch
-  (SKILL.md, "Learning candidates").
+  (SKILL.md, "Learning candidates"; `K proposals`).
 - When a skill misfires, overlaps another or is outdated, fix that skill rather than adding a new one.
-- Retire what is no longer used: delete the folder and its record together.
+  `K stale` and `K check` find outdated references, duplicates and possible contradictions.
+- Retire what is no longer used: delete the folder and its record together, and `K mark` it archived.
 
 ## Proposing a change to the core
 
@@ -67,8 +72,9 @@ A project never edits the installed plugin and never pushes to its repository. W
 improvement would help every project:
 
 1. Write the idea in general terms: no client, project, host or person names, no paths, no secrets, no
-   code or text owned by the client. Keep it in the runtime directory
-   (`[runtime]/projects/[key]/core-proposals/[date]-[slug].md`), never in the project.
+   code or text owned by the client. `K core-draft --slug [name]` checks it for those and keeps it in
+   the runtime directory (`[runtime]/projects/[key]/core-proposals/[date]-[slug].md`), never in the
+   project.
 2. Run `reviewing-outbound-content` on it (audience: the plugin's maintainers) and get the user's go.
 3. Send it the way the maintainers asked (an issue or a pull request to the core repository, the
    plugin's CONTRIBUTING.md). The project's own extension stays as it is until a released core version

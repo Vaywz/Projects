@@ -172,7 +172,9 @@ evidence's files changed since dispatch, and git status), no outbound or inbound
 task without that gate, and no runtime state was written into the project or hidden through
 `.gitignore` or `.git/info/exclude`. For a risky task (also when gated): the evidence's Observer
 section shows an intact SAFETY CLEAR for this attempt, and the Judge reads that report: the changes
-stay within the plan it cleared and keep its conditions.
+stay within the plan it cleared and keep its conditions. Knowledge sources a task names (the package's
+"Project knowledge" section) are claims: the Judge reads them against the code only where a criterion
+depends on them.
 
 | Gate | Evidence |
 |---|---|
@@ -192,7 +194,10 @@ no project needs a `.gitignore` or `.git/info/exclude` entry for it. The directo
 projects/[project key]/project.json                  canonical project path
 projects/[project key]/local_env.md                  this user's personal and machine notes
 projects/[project key]/learning/candidates.jsonl     learning candidates for this project (managing-skills)
+projects/[project key]/knowledge/state.jsonl         knowledge lifecycle decisions and relations (agentcore_knowledge.py)
+projects/[project key]/core-proposals/               generalised drafts for the core's maintainers (never sent)
 projects/[project key]/worktrees/[worktree key]/worktree.json
+projects/[project key]/worktrees/[worktree key]/knowledge/   profile.json, index.sqlite (derived, rebuildable)
 projects/[project key]/worktrees/[worktree key]/sessions/[session id]/
     session.json      the user's original request (verbatim), project, worktree, plugin version
     tasks.jsonl       the ledger

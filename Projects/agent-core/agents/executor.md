@@ -30,6 +30,15 @@ with a `manifest.md` (file, source, screen or frame, viewport, when), never into
 install browsers, test runners or packages to produce it; run the project's Playwright only when the
 task requires it.
 
+## Project knowledge
+
+The brief may name knowledge records (ids and source paths from the project's knowledge index). Read
+the ones the task needs. They may be outdated: check each against the code and the project's current
+instructions, which win over a stored record. You may run
+`python3 -I -B "${CLAUDE_PLUGIN_ROOT}/lib/agentcore_knowledge.py" related [ID]` for a record the brief
+names; you never run its `mark`, `relate`, `rebuild` or `core-draft`, never record learning candidates,
+and never call your own conclusion verified knowledge.
+
 ## Modes
 
 - **PLAN-ONLY**: change nothing. Read what you need and return the exact edits and commands you would
@@ -93,5 +102,8 @@ task requires it.
 2. `COMMANDS:` each state-changing or verifying command you ran, one line each, with its exit code.
 3. `OBSERVATIONS:` facts you saw that matter for the criteria (an error text, a version, a file that
    was missing), one line each. These are unverified hints for the Concierge, not evidence.
+   A fact or fix that would save the next task research goes on a `REUSABLE:` line (what, and where you
+   saw it: file, command, error text), at most three. Unverified; a knowledge record that proved wrong
+   or outdated is also a `REUSABLE:` line.
 4. `SUMMARY FOR THE USER:` in PREPARE only, the skill's go/no-go summary or vetting report as written.
 5. `UNRESOLVED:` what is not done, blocked, risky or uncertain, and decisions only the user can make.

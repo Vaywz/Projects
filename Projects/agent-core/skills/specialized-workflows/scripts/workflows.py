@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """Workflow routing and read-only design checks for AgentCore's specialized workflows.
 
-Writes nothing, anywhere. Reads only the plugin's playbooks and a fixed list of configuration files at the top of
-the project (never a walk of the repository), and the files a check names.
+Writes nothing, anywhere. Reads only the plugin's playbooks, a fixed list of configuration files in the project's
+component folders, and the files a check names. Component folders (an application in backend/, apps/web/, ...) are
+found by a bounded, breadth-first discovery of folder listings: limited depth, folder and entry counts; dependency,
+build, cache and hidden folders, folders ignored by .gitignore, folders the project's Claude Code settings deny to
+Read, and folders excluded (--exclude, or kept for the project in the AgentCore runtime) are never entered. A bare Read
+deny stops every read of project content. Never an unrestricted walk of the repository.
 
     python3 -I -B <skill dir>/scripts/workflows.py COMMAND ...
 
   list                              the playbooks: name, minimum mode, summary
-  detect [--root DIR]               technologies from known configuration files, the project's own skills and rules,
-                                    and MCP server names configured at project scope (names only, never values)
-  suggest --text TEXT [--max N] [--root DIR] [--no-detect]
+  detect [--root DIR] [--max-depth N] [--max-dirs N] [--max-entries N] [--max-components N] [--exclude GLOB ...]
+                                    technologies and component folders from known configuration files, the project's
+                                    own skills and rules, and MCP server names configured at project scope (names
+                                    only, never values)
+  suggest --text TEXT [--max N] [--root DIR] [--no-detect | --techs A,B]
                                     the playbooks a task needs (at most N, default 2, never more than 3) and the stack
-                                    notes of detected technologies those playbooks use; nothing for a plain task
+                                    notes of detected technologies those playbooks use; nothing for a plain task.
+                                    --techs reuses a stack already detected (no discovery walk); --no-detect routes
+                                    without stack notes
   contrast FG BG [--min RATIO]      WCAG contrast ratio of two colours (#rgb, #rrggbb, rgb()); exit 1 below --min
   tokens FILE                       design tokens in a CSS/SCSS/LESS or JSON file, normalised, one per line
   tokens-diff A B [--only NAME ...] tokens missing on either side or with different values; exit 1 on a difference
@@ -19,8 +27,10 @@ the project (never a walk of the repository), and the files a check names.
 Exit codes: 0 done; 1 a check found a difference or a value below the minimum; 2 a usage error.
 """
 import argparse
+import fnmatch
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -98,98 +108,434 @@ def json_keys(text, *sections):
     return keys
 
 
-def detect(root):
+# ---------- bounded component discovery ----------
+#
+# Applications are often not at the top of the repository (backend/, apps/web/, services/api/). Discovery walks the
+# folder tree breadth-first, shallow folders first, within fixed limits, and stops at the first limit reached: never an
+# unrestricted recursive scan. It reads folder listings only; a component is a folder holding a dependency manifest or
+# a framework entry point. Dependency, build, cache and hidden folders are never entered, nor folders the project's
+# Claude Code settings deny to Read, nor folders the user excluded.
+
+MARKERS = {"composer.json", "package.json", "pyproject.toml", "requirements.txt", "setup.py", "manage.py", "artisan",
+           "wp-config.php"}
+EXCLUDED_DIRS = {"node_modules", "vendor", "bower_components", "jspm_packages", "__pycache__", "site-packages",
+                 "dist", "build", "out", "target", "coverage", "storage", "cache", "caches", "tmp", "temp", "logs"}
+DISCOVERY_DEFAULTS = {"max_depth": 4, "max_dirs": 500, "max_entries": 20000, "max_components": 20}
+DISCOVERY_CEILINGS = {"max_depth": 8, "max_dirs": 5000, "max_entries": 200000, "max_components": 50}
+
+
+def discovery_limits(given=None):
+    limits = dict(DISCOVERY_DEFAULTS)
+    for k, v in (given or {}).items():
+        if k in limits and isinstance(v, int) and not isinstance(v, bool):
+            limits[k] = v
+    return {k: max(0 if k == "max_depth" else 1, min(v, DISCOVERY_CEILINGS[k])) for k, v in limits.items()}
+
+
+def path_matches(rel, pattern):
+    """Whether a project-relative path (posix) falls under a gitignore-style pattern ('dir/**', '**/x', 'a/*.json')."""
+    p = (pattern or "").strip()
+    if p.startswith("./"):
+        p = p[2:]
+    elif p.startswith("/") and not p.startswith("//"):
+        p = p[1:]  # in a project's settings, /path is relative to the project
+    if not p or p.startswith(("//", "~")):
+        return False
+    variants = {p, p[3:]} if p.startswith("**/") else {p}
+    for v in variants:
+        if not v:
+            continue
+        base = v[:-3] if v.endswith("/**") else v.rstrip("/")
+        if fnmatch.fnmatchcase(rel, v) or fnmatch.fnmatchcase(rel, base):
+            return True
+        if base and (rel.startswith(base + "/") if not any(c in base for c in "*?[")
+                     else any(fnmatch.fnmatchcase("/".join(rel.split("/")[:n]), base)
+                              for n in range(1, rel.count("/") + 1))):
+            return True
+    return False
+
+
+def read_denies(root):
+    """Read() deny rules of the project's Claude Code settings: ([project-relative patterns], all reads denied).
+    The settings files are the only files read to decide this; a rule for a path outside the project is ignored."""
+    pats, everything = [], False
+    top = root.as_posix().rstrip("/")
+    forms = [top]
+    if re.match(r"^[A-Za-z]:/", top):
+        forms.append("/" + top[0].lower() + top[2:])  # //c/Users/... form of C:/Users/...
+    for name in ("settings.json", "settings.local.json"):
+        try:
+            data = json.loads(read_small(root / ".claude" / name) or "{}")
+            deny = (data.get("permissions") or {}).get("deny") or []
+        except (ValueError, AttributeError):
+            continue
+        for rule in deny if isinstance(deny, list) else []:
+            rule = str(rule).strip()
+            m = re.fullmatch(r"Read(?:\((.*)\))?", rule)
+            if not m:
+                continue
+            pat = (m.group(1) or "").strip()
+            if pat in ("", "*", "**", "./**", "/**", "./*"):
+                everything = True
+                continue
+            if pat.startswith("//"):  # an absolute path: kept only when it is inside this project
+                absolute = pat[1:]
+                for form in forms:
+                    a, f = (absolute.casefold(), form.casefold()) if os.name == "nt" else (absolute, form)
+                    if a == f or a == f + "/**":
+                        everything = True
+                    elif a.startswith(f + "/"):
+                        pats.append(absolute[len(form) + 1:])
+                continue
+            pats.append(pat)
+    return pats, everything
+
+
+class Access:
+    """What the scripts may read in a project, enforced by the scripts themselves (Claude Code's permission rules do
+    not reach a Python process): Read() deny rules of the project's settings (a bare Read denies everything) and the
+    user's exclusions. Every listing, read, hash and retrieval asks it first."""
+
+    def __init__(self, root, exclude=()):
+        self.root = Path(root).resolve()
+        denies, self.everything = read_denies(self.root)
+        self.rules = [("excluded by the user", x) for x in exclude or ()] + \
+                     [("denied by a Read rule", x) for x in denies]
+
+    def why(self, rel):
+        if self.everything:
+            return "denied by a Read rule"
+        rel = (rel or "").strip("/")
+        if not rel or rel == ".":
+            return None
+        for why, pattern in self.rules:
+            if path_matches(rel, pattern):
+                return why
+        return None
+
+    def allows(self, rel):
+        return self.why(rel) is None
+
+
+# .gitignore rules for discovery (a subset of git's syntax: comments, negation, anchoring, folder-only patterns,
+# *, ?, ** and character classes). Read only from the folders discovery lists anyway, and .git/info/exclude.
+
+GITIGNORE_BYTES, GITIGNORE_LINES = 64 * 1024, 1000
+
+
+def glob_regex(pattern):
+    out, i = [], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("/**", i) and i + 3 == len(pattern):
+            out.append("(?:/.*)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = pattern.find("]", i + 1)
+            if j < 0:
+                out.append(re.escape(c))
+                i += 1
+            else:
+                body = pattern[i + 1:j].replace("\\", "\\\\")
+                out.append("[" + ("^" + body[1:] if body.startswith("!") else body) + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def gitignore_rules(text, base):
+    rules = []
+    for line in text.splitlines()[:GITIGNORE_LINES]:
+        line = line.rstrip()
+        if not line or line.startswith("#"):
+            continue
+        neg = line.startswith("!")
+        if neg:
+            line = line[1:]
+        if line.startswith("\\"):
+            line = line[1:]
+        dir_only = line.endswith("/")
+        line = line.rstrip("/")
+        if not line:
+            continue
+        anchored = "/" in line
+        try:
+            rules.append((base, anchored, dir_only, neg, glob_regex(line.lstrip("/"))))
+        except re.error:
+            continue
+    return rules
+
+
+def git_ignored(rel, is_dir, rules):
+    ignored = False
+    for base, anchored, dir_only, neg, rx in rules:
+        if base and not rel.startswith(base + "/"):
+            continue
+        if dir_only and not is_dir:
+            continue
+        sub = rel[len(base) + 1:] if base else rel
+        if rx.match(sub if anchored else sub.rsplit("/", 1)[-1]):
+            ignored = not neg
+    return ignored
+
+
+def discover(root, limits=None, exclude=(), gitignore=True, access=None):
+    """Component folders under root, breadth-first and bounded. Reads folder listings only (and .gitignore files of
+    listed folders). Nothing at all when the project's settings deny Read."""
     root = Path(root).resolve()
+    lim = discovery_limits(limits)
+    access = access or Access(root, exclude)
+    out = {"limits": lim, "dirs": 0, "entries": 0, "deeper": 0, "truncated": [], "skipped": [], "components": [],
+           "restricted": access.everything, "gitignore": bool(gitignore)}
+    if access.everything:
+        out["truncated"].append("the project's settings deny Read: nothing in the project is read")
+        return out
+
+    def skip(text):
+        if len(out["skipped"]) < 20:
+            out["skipped"].append(text)
+
+    base_rules = []
+    if gitignore and access.allows(".git/info/exclude") and (root / ".git" / "info" / "exclude").is_file():
+        base_rules = gitignore_rules(read_small(root / ".git" / "info" / "exclude")[:GITIGNORE_BYTES], "")
+    queue = [(root, "", 0, base_rules)]
+    while queue:
+        folder, rel, depth, rules = queue.pop(0)
+        if out["dirs"] >= lim["max_dirs"]:
+            out["truncated"].append("folder limit %d reached" % lim["max_dirs"])
+            break
+        out["dirs"] += 1
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            continue
+        if out["entries"] + len(entries) > lim["max_entries"]:
+            out["truncated"].append("entry limit %d reached" % lim["max_entries"])
+            break
+        out["entries"] += len(entries)
+        names = {e.name.lower() for e in entries}
+        if "pyvenv.cfg" in names:
+            continue  # a Python virtual environment
+        if gitignore and ".gitignore" in names:
+            grel = (rel + "/" if rel else "") + ".gitignore"
+            if access.allows(grel):
+                rules = rules + gitignore_rules(read_small(folder / ".gitignore")[:GITIGNORE_BYTES], rel)
+        markers = []
+        for e in entries:
+            try:
+                if not e.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            frel = (rel + "/" if rel else "") + e.name
+            if e.name.lower() not in MARKERS:
+                continue
+            why = access.why(frel) or ("ignored by .gitignore" if git_ignored(frel, False, rules) else None)
+            if why:
+                skip("%s (%s)" % (frel, why))
+                continue
+            markers.append(frel)
+        if markers or not rel:
+            if markers and len(out["components"]) >= lim["max_components"]:
+                if "component limit" not in " ".join(out["truncated"]):
+                    out["truncated"].append("component limit %d reached" % lim["max_components"])
+            else:
+                out["components"].append({"path": rel or ".", "markers": markers})
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue  # symlinked folders are never followed
+            except OSError:
+                continue
+            if e.name.startswith(".") or e.name.lower() in EXCLUDED_DIRS:
+                continue
+            drel = (rel + "/" if rel else "") + e.name
+            why = access.why(drel) or ("ignored by .gitignore" if git_ignored(drel, True, rules) else None)
+            if why:
+                skip("%s/ (%s)" % (drel, why))
+                continue
+            if depth >= lim["max_depth"]:
+                out["deeper"] += 1  # expected in any real project: reported, not an error
+                continue
+            queue.append((Path(e.path), drel, depth + 1, rules))
+    root_comp = [c for c in out["components"] if c["path"] == "."]
+    if root_comp and not root_comp[0]["markers"]:
+        root_comp[0]["repository_only"] = True  # the top of the repository, for repository-wide files (CI, compose)
+    return out
+
+
+def persisted_settings(root):
+    """The discovery settings kept in the AgentCore runtime for this project (limits, exclusions, .gitignore
+    switch); empty when the runtime is not available. Reads the runtime's config files only."""
+    try:
+        sys.path.insert(0, str(SKILL.parents[1] / "lib"))
+        import agentcore_runtime as rt
+        return rt.discovery_settings(cwd=root)
+    except Exception:  # noqa: BLE001 - the runtime is optional for routing
+        return {"limits": {}, "exclude": [], "gitignore": True}
+    finally:
+        sys.path.pop(0)
+
+
+def detect_in(base, prefix, denied=lambda rel: False):
+    """Technologies from the known configuration files of one folder; evidence is relative to the project."""
     found = {}
 
     def add(name, evidence):
         found.setdefault(name, evidence)
 
-    def exists(rel):
-        return (root / rel).exists()
+    def ev(rel):
+        return (prefix + "/" + rel) if prefix else rel
 
-    composer = read_small(root / "composer.json")
+    def exists(rel):
+        return not denied(ev(rel)) and (base / rel).exists()
+
+    def read(rel):
+        return "" if denied(ev(rel)) else read_small(base / rel)
+
+    composer = read("composer.json")
     ckeys = json_keys(composer, "require", "require-dev")
-    package = read_small(root / "package.json")
+    package = read("package.json")
     pkeys = json_keys(package, "dependencies", "devDependencies", "peerDependencies")
     if composer:
-        add("php", "composer.json")
+        add("php", ev("composer.json"))
     if exists("artisan") or "laravel/framework" in ckeys:
-        add("php-laravel", "artisan" if exists("artisan") else "composer.json: laravel/framework")
+        add("php-laravel", ev("artisan") if exists("artisan") else ev("composer.json") + ": laravel/framework")
+    if "filament/filament" in ckeys:
+        add("filament", ev("composer.json") + ": filament/filament")
+    if "livewire/livewire" in ckeys:
+        add("livewire", ev("composer.json") + ": livewire/livewire")
     if exists("wp-config.php") or exists("wp-content") or {"johnpbloch/wordpress", "roots/wordpress"} & ckeys:
-        add("wordpress", "wp-config.php / wp-content / composer.json")
+        add("wordpress", ev("wp-config.php / wp-content / composer.json"))
     if exists("wp-content/plugins/woocommerce") or any("woocommerce" in k for k in ckeys):
-        add("woocommerce", "wp-content/plugins/woocommerce or composer.json")
+        add("woocommerce", ev("wp-content/plugins/woocommerce or composer.json"))
     if pkeys & {"react", "next", "@remix-run/react"}:
-        add("react", "package.json: react")
+        add("react", ev("package.json") + ": react")
     if "vue" in pkeys or "nuxt" in pkeys:
-        add("vue", "package.json: vue")
+        add("vue", ev("package.json") + ": vue")
     if any(k.startswith("@inertiajs/") for k in pkeys) or "inertiajs/inertia-laravel" in ckeys:
-        add("inertia", "package.json/composer.json: inertia")
+        add("inertia", ev("package.json/composer.json") + ": inertia")
     if package:
-        add("node", "package.json")
+        add("node", ev("package.json"))
+    if "vite" in pkeys:
+        add("vite", ev("package.json") + ": vite")
+    if "typescript" in pkeys:
+        add("typescript", ev("package.json") + ": typescript")
+    if "tailwindcss" in pkeys:
+        add("tailwind", ev("package.json") + ": tailwindcss")
     if "@playwright/test" in pkeys or "playwright" in pkeys or exists("playwright.config.ts") \
             or exists("playwright.config.js"):
-        add("playwright", "package.json or playwright.config")
-    py = "\n".join(read_small(root / n) for n in ("pyproject.toml", "requirements.txt", "requirements-dev.txt"))
+        add("playwright", ev("package.json or playwright.config"))
+    py = "\n".join(read(n) for n in ("pyproject.toml", "requirements.txt", "requirements-dev.txt"))
     if py.strip() or exists("setup.py"):
-        add("python", "pyproject.toml / requirements.txt / setup.py")
+        add("python", ev("pyproject.toml / requirements.txt / setup.py"))
     if exists("manage.py") or re.search(r"(?im)^\s*[\"']?django\b", py):
-        add("django", "manage.py" if exists("manage.py") else "Python requirements: django")
+        add("django", ev("manage.py") if exists("manage.py") else ev("Python requirements") + ": django")
     compose_names = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
-    compose = "\n".join(read_small(root / n) for n in compose_names)
+    compose = "\n".join(read(n) for n in compose_names)
     if exists("Dockerfile") or compose.strip():
-        add("docker", "Dockerfile / compose file")
+        add("docker", ev("Dockerfile / compose file"))
     for d in ("nginx.conf", "nginx", "docker/nginx", ".docker/nginx", "deploy/nginx"):
         if exists(d):
-            add("nginx", d)
+            add("nginx", ev(d))
             break
     for d in (".github/workflows", ".gitlab-ci.yml", "bitbucket-pipelines.yml", "Jenkinsfile", ".circleci",
               "azure-pipelines.yml"):
         if exists(d):
-            add("ci-cd", d)
+            add("ci-cd", ev(d))
             break
     for d in ("database/migrations", "migrations", "alembic.ini", "prisma/schema.prisma", "schema.sql"):
         if exists(d):
-            add("sql", d)
+            add("sql", ev(d))
             break
     if "sql" not in found and re.search(r"(?i)\b(mysql|mariadb|postgres|postgresql)\b", compose):
-        add("sql", "compose file: database service")
-    units = [p.name for d in (root, root / "deploy") if d.is_dir() for p in d.glob("*.service")]
+        add("sql", ev("compose file") + ": database service")
+    units = [p.name for d in (base, base / "deploy") if d.is_dir() for p in d.glob("*.service")]
     for d in ("ansible.cfg", "deploy", "Procfile", "Vagrantfile"):
         if exists(d):
-            add("linux-server", d)
+            add("linux-server", ev(d))
             break
     if "linux-server" not in found and units:
-        add("linux-server", units[0])
+        add("linux-server", ev(units[0]))
+    return found
 
+
+def project_info(root, access):
+    """The project's own skills and rules (names) and MCP server names at project scope; nothing when denied."""
     claude = root / ".claude"
-    skills = sorted(p.parent.name for p in (claude / "skills").glob("*/SKILL.md")) if claude.is_dir() else []
-    rules = sorted(p.name for p in (claude / "rules").glob("*.md")) if claude.is_dir() else []
+    skills = sorted(p.parent.name for p in (claude / "skills").glob("*/SKILL.md")
+                    if access.allows(p.relative_to(root).as_posix())) if access.allows(".claude/skills") else []
+    rules = sorted(p.name for p in (claude / "rules").glob("*.md")
+                   if access.allows(p.relative_to(root).as_posix())) if access.allows(".claude/rules") else []
     mcp = []
-    try:
-        data = json.loads(read_small(root / ".mcp.json") or "{}")
-        servers = data.get("mcpServers") if isinstance(data, dict) else None
-        mcp = sorted(servers) if isinstance(servers, dict) else []
-    except ValueError:
-        pass
+    if access.allows(".mcp.json"):
+        try:
+            data = json.loads(read_small(root / ".mcp.json") or "{}")
+            servers = data.get("mcpServers") if isinstance(data, dict) else None
+            mcp = sorted(servers) if isinstance(servers, dict) else []
+        except ValueError:
+            pass
+    return {"claude_md": access.allows("CLAUDE.md") and (root / "CLAUDE.md").is_file(), "skills": skills,
+            "rules": rules, "mcp_servers_project_scope": mcp, "read_denied": access.everything}
+
+
+def detect(root, limits=None, exclude=(), discovered=None, access=None, gitignore=True):
+    """Technologies of the project and of each component folder that bounded discovery finds, within Access."""
+    root = Path(root).resolve()
+    access = access or Access(root, exclude)
+    disc = discovered or discover(root, limits, exclude, gitignore, access)
+    found, components = {}, []
+    for comp in [] if access.everything else disc["components"]:
+        rel = comp["path"]
+        techs = detect_in(root if rel == "." else root / rel, "" if rel == "." else rel,
+                          lambda r: not access.allows(r))
+        for name, evidence in techs.items():
+            found.setdefault(name, evidence)
+        if comp["markers"]:
+            components.append({"path": rel, "manifests": comp["markers"],
+                               "technologies": [{"name": k, "evidence": v} for k, v in techs.items()]})
     return {"root": str(root),
             "technologies": [{"name": k, "evidence": v} for k, v in found.items()],
+            "components": components,
+            "discovery": {k: disc.get(k) for k in ("limits", "dirs", "entries", "deeper", "truncated", "skipped",
+                                                    "restricted", "gitignore")},
             "stack_notes": sorted({str(STACKS / (n + ".md")) for n in stack_names(found)}),
-            "project": {"claude_md": (root / "CLAUDE.md").is_file(), "skills": skills, "rules": rules,
-                        "mcp_servers_project_scope": mcp}}
+            "project": project_info(root, access)}
+
+
+def detect_with_settings(root, limits=None, exclude=()):
+    """detect() with the settings kept in the runtime for this project, plus those given on the command line."""
+    cfg = persisted_settings(root)
+    merged = dict(cfg["limits"], **(limits or {}))
+    return detect(root, merged, list(cfg["exclude"]) + [x for x in exclude or () if x not in cfg["exclude"]],
+                  gitignore=cfg["gitignore"])
 
 
 def stack_names(found):
     """Map detected technologies to stack-note names."""
     m = {"php-laravel": "php-laravel", "wordpress": "wordpress", "woocommerce": "wordpress", "react": "react",
          "vue": "vue-inertia", "inertia": "vue-inertia", "django": "django", "node": "node", "sql": "sql",
-         "docker": "docker", "nginx": "nginx", "linux-server": "linux-server", "ci-cd": "ci-cd"}
+         "docker": "docker", "nginx": "nginx", "linux-server": "linux-server", "ci-cd": "ci-cd",
+         "filament": "php-laravel", "livewire": "php-laravel"}
     return {m[n] for n in found if n in m}
 
 
-def cmd_detect(root):
-    print(json.dumps(detect(root), indent=2))
+def cmd_detect(root, limits, exclude):
+    print(json.dumps(detect_with_settings(root, limits, exclude), indent=2))
     return 0
 
 
@@ -204,7 +550,7 @@ def score(text, triggers):
     return hits
 
 
-def suggest(text, max_n=2, root=".", use_detect=True):
+def suggest(text, max_n=2, root=".", use_detect=True, techs=None):
     max_n = max(1, min(int(max_n), MAX_COMBINED))
     scored = []
     for w in playbooks():
@@ -219,7 +565,14 @@ def suggest(text, max_n=2, root=".", use_detect=True):
         best = max(n for n, w, _ in scored if not w["explicit"]) if any(not w["explicit"] for _, w, _ in scored) else 0
         floor = max(1, math.ceil(best / 2.0))
         chosen = [(w, hits) for n, w, hits in scored if w["explicit"] or n >= floor][:max_n]
-    det = detect(root) if use_detect else {"technologies": [], "project": {}}
+    if techs is not None:  # the stack is already known (K init or an earlier detect): no discovery walk
+        root_path = Path(root).resolve()
+        det = {"technologies": [{"name": t} for t in techs],
+               "project": project_info(root_path, Access(root_path, persisted_settings(root_path)["exclude"]))}
+    elif use_detect:
+        det = detect_with_settings(root)
+    else:
+        det = {"technologies": [], "project": {}}
     have = stack_names({t["name"]: 1 for t in det["technologies"]})
     notes = sorted({n for w, _ in chosen for n in w["stacks"] if n in have})
     return {"workflows": [{"name": w["name"], "min_mode": w["min_mode"], "variants": w["variants"],
@@ -228,8 +581,8 @@ def suggest(text, max_n=2, root=".", use_detect=True):
             "project": det.get("project", {})}
 
 
-def cmd_suggest(text, max_n, root, use_detect):
-    r = suggest(text, max_n, root, use_detect)
+def cmd_suggest(text, max_n, root, use_detect, techs=None):
+    r = suggest(text, max_n, root, use_detect, techs)
     if not r["workflows"]:
         print("NO WORKFLOW: a plain task; load no playbook.")
         return 0
@@ -379,11 +732,16 @@ def main(argv=None):
     sub.add_parser("list")
     d = sub.add_parser("detect")
     d.add_argument("--root", default=".")
+    for k in DISCOVERY_DEFAULTS:
+        d.add_argument("--" + k.replace("_", "-"), type=int, dest=k)
+    d.add_argument("--exclude", action="append", default=[])
     s = sub.add_parser("suggest")
     s.add_argument("--text", required=True)
     s.add_argument("--max", type=int, default=2)
     s.add_argument("--root", default=".")
     s.add_argument("--no-detect", action="store_true")
+    s.add_argument("--techs", help="the detected technologies, comma-separated (from K init or detect): routes "
+                                   "with their stack notes without walking the project again")
     c = sub.add_parser("contrast")
     c.add_argument("fg")
     c.add_argument("bg")
@@ -398,9 +756,11 @@ def main(argv=None):
     if a.cmd == "list":
         return cmd_list()
     if a.cmd == "detect":
-        return cmd_detect(a.root)
+        return cmd_detect(a.root, {k: getattr(a, k) for k in DISCOVERY_DEFAULTS if getattr(a, k) is not None},
+                          a.exclude)
     if a.cmd == "suggest":
-        return cmd_suggest(a.text, a.max, a.root, not a.no_detect)
+        techs = [t.strip() for t in a.techs.split(",") if t.strip()] if a.techs is not None else None
+        return cmd_suggest(a.text, a.max, a.root, not a.no_detect, techs)
     if a.cmd == "contrast":
         return cmd_contrast(a.fg, a.bg, a.min)
     if a.cmd == "tokens":

@@ -22,6 +22,9 @@ Layout:
   <root>/projects/<project-key>/project.json             the canonical project path
   <root>/projects/<project-key>/local_env.md             this user's personal and machine notes (optional)
   <root>/projects/<project-key>/learning/candidates.jsonl  learning candidates for this project (append-only)
+  <root>/projects/<project-key>/knowledge/state.jsonl      knowledge lifecycle decisions and relations (append-only)
+  <root>/projects/<project-key>/core-proposals/            generalised drafts for the core's maintainers (never sent)
+  <root>/projects/<project-key>/worktrees/<worktree-key>/knowledge/  profile.json and index.sqlite (rebuildable)
   <root>/config.json                                      optional: the user's budget defaults per mode
   <root>/projects/<project-key>/worktrees/<worktree-key>/worktree.json
   <root>/projects/<project-key>/worktrees/<worktree-key>/sessions/<session-id>/session.json ...
@@ -34,17 +37,23 @@ a sha256 prefix of the canonical path. Session ids are <date>-<time>-<8 random h
                                                                 legacy_runtime_roots
   python3 -I -B <plugin>/lib/agentcore_runtime.py new-session --kind outbound|inbound
                                                                 makes a session folder; prints its path
-  python3 -I -B <plugin>/lib/agentcore_runtime.py learn add --kind KIND --text TEXT [--source S]
+  python3 -I -B <plugin>/lib/agentcore_runtime.py learn add --kind KIND --text TEXT [--source S] [--scope S]
+                [--usefulness U] [--tags A,B] [--verified-by EVIDENCE]
                                                                 records a learning candidate for this project
+                                                                (deduplicated; a repeat from the same source adds nothing)
   python3 -I -B <plugin>/lib/agentcore_runtime.py learn list [--all]
-                                                                open candidates, grouped, with how often each was seen
-  python3 -I -B <plugin>/lib/agentcore_runtime.py learn mark ID --status adopted|rejected|deferred [--note N]
-                                                                closes a candidate after managing-skills decided on it
+                                                                open and verified candidates, grouped, with how often
+                                                                each was seen
+  python3 -I -B <plugin>/lib/agentcore_runtime.py learn mark ID --status verified|adopted|rejected|deferred [--note N]
+                                                                verified needs the evidence in --note; adopted, rejected
+                                                                and deferred close it after managing-skills decided
 
 Learning candidates are what a session noticed that might improve this project's own skills, rules or CLAUDE.md
 (a repeated workflow, a recurring bug, a repeated correction, a missing or outdated instruction, an overlap, a
-verified solution). They stay in the runtime directory, per project: never in the repository, never shared with
-another project and never sent to the plugin's maintainers. managing-skills reviews them in batches.
+verified solution, a decision, a repeated configuration problem). Each carries its provenance (source), scope,
+verification status and why it would help again. They stay in the runtime directory, per project: never in the
+repository, never shared with another project and never sent to the plugin's maintainers. managing-skills reviews them
+in batches; lib/agentcore_knowledge.py indexes them with the project's own skills, rules and decision records.
 Run from the project (any folder inside it). Standard library only.
 """
 import datetime as dt
@@ -387,8 +396,10 @@ def session_or_new(ref, kind, cwd=None):
 
 # ---------- learning candidates ----------
 
-LEARN_KINDS = ("workflow", "bug", "correction", "missing-instruction", "outdated-skill", "overlap", "solution")
-LEARN_STATUS = ("adopted", "rejected", "deferred")
+LEARN_KINDS = ("workflow", "bug", "correction", "missing-instruction", "outdated-skill", "overlap", "solution",
+               "decision", "config")
+LEARN_STATUS = ("verified", "adopted", "rejected", "deferred")
+LEARN_OPEN = ("open", "verified")  # still waiting for a managing-skills decision
 _SECRETISH = re.compile(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}"
                         r"|\b(?:sk|rk)-[A-Za-z0-9_-]{20,}|(?:password|secret|token|api_?key)\s*[:=]\s*\S{4,})")
 
@@ -402,6 +413,18 @@ def _learn_id(kind, text):
     return hashlib.sha256((kind + "|" + norm).encode("utf-8")).hexdigest()[:12]
 
 
+def _loose(text):
+    """The comparison form for deduplication: case, digits, punctuation and spacing ignored."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", re.sub(r"\d+", "0", (text or "").lower())).split())
+
+
+def _clean(value, limit, label):
+    value = " ".join((value or "").split())
+    if len(value) > limit:
+        raise ValueError("keep --%s under %d characters" % (label, limit))
+    return value
+
+
 def _append(path, record):
     ensure_project_dir(path.parent)
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
@@ -412,7 +435,9 @@ def _append(path, record):
         os.close(fd)
 
 
-def learn_add(kind, text, source=None, cwd=None):
+def learn_add(kind, text, source=None, cwd=None, scope=None, usefulness=None, tags=None, verified_by=None):
+    """Record a candidate; returns (id, recorded). A repeat of a known candidate (same kind, same text with case,
+    digits and punctuation ignored) counts as seen again, except from a source that already reported it."""
     if kind not in LEARN_KINDS:
         raise ValueError("kind must be one of %s" % ", ".join(LEARN_KINDS))
     text = " ".join((text or "").split())
@@ -420,17 +445,36 @@ def learn_add(kind, text, source=None, cwd=None):
         raise ValueError("give --text: one or two sentences, in general terms")
     if len(text) > 500:
         raise ValueError("keep a candidate under 500 characters; it is a pointer, not a document")
-    if _SECRETISH.search(text) or _SECRETISH.search(source or ""):
+    source = _clean(source, 200, "source")
+    scope = _clean(scope, 200, "scope")
+    usefulness = _clean(usefulness, 300, "usefulness")
+    verified_by = _clean(verified_by, 300, "verified-by")
+    tags = sorted({t.strip().lower() for t in (tags or "").split(",") if t.strip()})[:8]
+    if any(_SECRETISH.search(v) for v in (text, source, scope, usefulness, verified_by, " ".join(tags))):
         raise ValueError("REFUSED: the candidate looks like it holds a secret; describe where it is, never its value")
+    known = learn_list(include_closed=True, cwd=cwd)
     cid = _learn_id(kind, text)
-    _append(learning_file(cwd), {"id": cid, "event": "seen", "kind": kind, "text": text, "source": source or "",
+    if cid not in known:
+        loose = _loose(text)
+        cid = next((k for k, v in known.items() if v.get("kind") == kind and _loose(v.get("text")) == loose), cid)
+    if cid in known and source and source in known[cid]["sources"]:
+        return cid, False
+    _append(learning_file(cwd), {"id": cid, "event": "seen", "kind": kind, "text": text, "source": source,
+                                 "scope": scope, "usefulness": usefulness, "tags": tags,
                                  "at": now(), "plugin_version": plugin_version()})
-    return cid
+    if verified_by:
+        _append(learning_file(cwd), {"id": cid, "event": "verified", "note": verified_by, "at": now()})
+    return cid, True
 
 
 def learn_mark(cid, status, note=None, cwd=None):
     if status not in LEARN_STATUS:
         raise ValueError("status must be one of %s" % ", ".join(LEARN_STATUS))
+    if status == "verified" and not (note or "").strip():
+        raise ValueError("verified needs --note with the evidence (a Judge-approved task, a passing check, the "
+                         "user's confirmation); a conclusion nobody checked stays a candidate")
+    if _SECRETISH.search(note or ""):
+        raise ValueError("REFUSED: the note looks like it holds a secret")
     if cid not in learn_list(include_closed=True, cwd=cwd):
         raise ValueError("no learning candidate %s in this project" % cid)
     _append(learning_file(cwd), {"id": cid, "event": status, "note": note or "", "at": now()})
@@ -447,7 +491,8 @@ def learn_list(include_closed=False, cwd=None):
                 continue
             if not isinstance(r, dict) or "id" not in r:
                 continue
-            it = items.setdefault(r["id"], {"id": r["id"], "count": 0, "status": "open", "sources": []})
+            it = items.setdefault(r["id"], {"id": r["id"], "count": 0, "status": "open", "sources": [],
+                                            "scope": "", "usefulness": "", "tags": [], "verification": "unverified"})
             if r.get("event") == "seen":
                 it["count"] += 1
                 it.setdefault("kind", r.get("kind"))
@@ -456,12 +501,96 @@ def learn_list(include_closed=False, cwd=None):
                 it["last"] = r.get("at")
                 if r.get("source") and r["source"] not in it["sources"]:
                     it["sources"].append(r["source"])
+                for field in ("scope", "usefulness"):
+                    if r.get(field) and not it[field]:
+                        it[field] = r[field]
+                for tag in r.get("tags") or []:
+                    if isinstance(tag, str) and tag not in it["tags"]:
+                        it["tags"].append(tag)
                 if it["status"] == "deferred":
                     it["status"] = "open"
+            elif r.get("event") == "verified":
+                it["verification"] = "verified"
+                it["evidence"] = r.get("note", "")
+                if it["status"] in LEARN_OPEN:
+                    it["status"] = "verified"
             elif r.get("event") in LEARN_STATUS:
                 it["status"] = r["event"]
                 it["note"] = r.get("note", "")
-    return {k: v for k, v in items.items() if include_closed or v["status"] == "open"}
+    return {k: v for k, v in items.items() if include_closed or v["status"] in LEARN_OPEN}
+
+
+# ---------- discovery settings (limits and exclusions; runtime only, never the project) ----------
+
+MAX_EXCLUDES = 50
+
+
+def _config(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def project_config_path(cwd=None):
+    return identity(cwd)["project_dir"] / "config.json"
+
+
+def discovery_settings(cwd=None):
+    """Discovery limits, exclusions and the .gitignore switch: the runtime's config.json, then this project's
+    config.json in the runtime directory. Exclusions of both are combined; the project's limits win."""
+    limits, exclude, gitignore = {}, [], True
+    for path in (runtime_root() / "config.json", project_config_path(cwd)):
+        cfg = _config(path).get("discovery")
+        if not isinstance(cfg, dict):
+            continue
+        for k, v in cfg.items():
+            if k.startswith("max_") and isinstance(v, int) and not isinstance(v, bool):
+                limits[k] = v
+        for x in cfg["exclude"] if isinstance(cfg.get("exclude"), list) else []:
+            x = str(x).strip()
+            if x and x not in exclude:
+                exclude.append(x)
+        if isinstance(cfg.get("gitignore"), bool):
+            gitignore = cfg["gitignore"]
+    return {"limits": limits, "exclude": exclude[:MAX_EXCLUDES], "gitignore": gitignore}
+
+
+def clean_exclude(pattern):
+    """A project-relative exclusion pattern, or ValueError: never absolute, never outside the project."""
+    p = str(pattern or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    if not p or "\x00" in p or len(p) > 200:
+        raise ValueError("REFUSED: an exclusion is a project-relative path or glob of at most 200 characters")
+    if p.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", p) or ".." in p.split("/"):
+        raise ValueError("REFUSED: %s is not a path inside the project (use a relative path such as legacy/**)" % p)
+    return p.rstrip("/") or p
+
+
+def set_exclusions(add=(), remove=(), cwd=None):
+    """Add or remove this project's exclusions; stored in the runtime, kept for every later refresh."""
+    add = [clean_exclude(x) for x in add or ()]
+    remove = [clean_exclude(x) for x in remove or ()]
+    path = project_config_path(cwd)
+    data = _config(path)
+    disc = data.get("discovery") if isinstance(data.get("discovery"), dict) else {}
+    current = [str(x) for x in disc["exclude"]] if isinstance(disc.get("exclude"), list) else []
+    for x in add:
+        if x not in current:
+            current.append(x)
+    current = [x for x in current if x not in remove]
+    if len(current) > MAX_EXCLUDES:
+        raise ValueError("REFUSED: at most %d exclusions per project" % MAX_EXCLUDES)
+    disc["exclude"] = current
+    data["discovery"] = disc
+    ensure_project_dir(path.parent, cwd)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp, str(path))
+    return current
 
 
 # ---------- command line ----------
@@ -487,7 +616,12 @@ def main(argv=None):
     la = lsp.add_parser("add")
     la.add_argument("--kind", choices=LEARN_KINDS, required=True)
     la.add_argument("--text", required=True)
-    la.add_argument("--source", help="where it was seen, e.g. a session id or task id; no personal details")
+    la.add_argument("--source", help="provenance: where it was seen, e.g. a session id or task id; no personal details")
+    la.add_argument("--scope", help="where it applies: a component, a folder or file pattern, a workflow")
+    la.add_argument("--usefulness", help="why it would save work again (one line)")
+    la.add_argument("--tags", help="comma-separated tags, e.g. backend,orders")
+    la.add_argument("--verified-by", help="evidence that it was verified (a Judge-approved task, a passing check, "
+                                          "the user's confirmation); without it the candidate stays unverified")
     ll = lsp.add_parser("list")
     ll.add_argument("--all", action="store_true", help="also adopted, rejected and deferred candidates")
     lm = lsp.add_parser("mark")
@@ -501,16 +635,23 @@ def main(argv=None):
             info["sessions_dir"] = sessions_dir().as_posix()
             info["local_env"] = local_env_path().as_posix()
             info["learning"] = learning_file().as_posix()
+            info["knowledge_state"] = (identity()["project_dir"] / "knowledge" / "state.jsonl").as_posix()
+            info["knowledge_index"] = (worktree_dir() / "knowledge" / "index.sqlite").as_posix()
             info["plugin_version"] = plugin_version()
             info["legacy_runtime_roots"] = [p.as_posix() for p in legacy_roots(identity()["runtime_root"])]
             print(json.dumps(info, ensure_ascii=False, indent=2))
             return 0
         if a.cmd == "learn":
             if a.learn_cmd == "add":
-                cid = learn_add(a.kind, a.text, a.source)
-                seen = learn_list(include_closed=True)[cid]["count"]
-                print("learning candidate %s recorded (%s, seen %d time(s)) in %s"
-                      % (cid, a.kind, seen, learning_file().as_posix()))
+                cid, recorded = learn_add(a.kind, a.text, a.source, scope=a.scope, usefulness=a.usefulness,
+                                          tags=a.tags, verified_by=a.verified_by)
+                it = learn_list(include_closed=True)[cid]
+                if recorded:
+                    print("learning candidate %s recorded (%s, %s, seen %d time(s)) in %s"
+                          % (cid, a.kind, it["verification"], it["count"], learning_file().as_posix()))
+                else:
+                    print("learning candidate %s already recorded from this source; nothing added (seen %d time(s))"
+                          % (cid, it["count"]))
             elif a.learn_cmd == "mark":
                 learn_mark(a.id, a.status, a.note)
                 print("learning candidate %s: %s" % (a.id, a.status))

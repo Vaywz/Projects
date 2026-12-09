@@ -28,7 +28,7 @@ Session
 Tasks  (all take --ledger PATH)
   add-task ID --title T --instructions I --accept A [--accept A ...] [--file P ...] [--depends-on ID ...]
            [--check CMD ...] [--constraints C] [--gate outbound|inbound|setup] [--risky] [--agent NAME]
-           [--workflow NAME ...]
+           [--workflow NAME ...] [--knowledge PATH ...]
                                  append one task from flags (agents add tasks this way: Claude Code's
                                  shell check refuses commands with braces and quotes, i.e. inline JSON)
   add -|JSON                     append task(s) as JSON, all or nothing (for scripts)
@@ -91,6 +91,10 @@ Workflows (playbooks of skills/specialized-workflows, recorded with --workflow; 
   at most 3 per task: a core playbook name, `penpot:design-to-code|code-to-design|audit`, or `project:<skill>`
   for a skill in the project's .claude/skills/. A Penpot task is risky; one that changes the design file
   (code-to-design) is also gated outbound. One synchronization direction per session, and one Penpot audit.
+
+Knowledge (sources of project knowledge the brief names, recorded with --knowledge; they never change a budget)
+  at most 6 paths relative to the project, inside it, existing when the task is added. The review package lists
+  each with its current sha256 (or "missing") so the Judge checks the source itself instead of trusting a summary.
 """
 import argparse
 import datetime as dt
@@ -117,7 +121,7 @@ STATUSES = {"pending", "dispatched", "awaiting_go", "approved", "done", "failed"
 TERMINAL = {"done", "cancelled", "stopped"}
 REQUIRED = {"id": str, "title": str, "instructions": str, "acceptance": list, "status": str}
 OPTIONAL = {"agent": str, "depends_on": list, "files": list, "checks": list, "constraints": str, "risky": bool,
-            "workflows": list,
+            "workflows": list, "knowledge": list,
             "gate": str, "attempts": int, "result": str, "updated": str, "payload": dict, "review": dict,
             "shown": dict, "approval": dict, "history": list, "observer": list, "criteria_sha256": str,
             "invocations": list, "judge": list, "evidence_records": list, "failures": list, "retries": list,
@@ -141,6 +145,7 @@ TRANSITIONS = {
 NEEDS_RESULT = {"failed", "blocked", "stopped"}
 PLAYBOOKS = PLUGIN_ROOT / "skills" / "specialized-workflows" / "references" / "workflows"
 MAX_WORKFLOWS = 3  # combine playbooks only when the task needs them
+MAX_KNOWLEDGE = 6  # knowledge sources a task may name (agentcore_knowledge.py context keeps them few)
 PENPOT_VARIANTS = ("design-to-code", "code-to-design", "audit")
 PENPOT_OPPOSITE = {"design-to-code": "code-to-design", "code-to-design": "design-to-code"}
 WORKFLOW_RE = re.compile(r"^(project:[A-Za-z0-9][A-Za-z0-9_.-]*|[a-z][a-z0-9-]*(:[a-z0-9-]+)?)$")
@@ -359,6 +364,38 @@ def workflow_problems(t):
     return errors
 
 
+def knowledge_problems(t):
+    """Static rules for a task's knowledge sources: at most MAX_KNOWLEDGE relative paths that stay in the project."""
+    errors, kn = [], t.get("knowledge") or []
+    if len(kn) > MAX_KNOWLEDGE:
+        errors.append("at most %d knowledge sources per task (retrieve fewer, more relevant records)" % MAX_KNOWLEDGE)
+    if all(isinstance(k, str) for k in kn) and len(set(kn)) != len(kn):
+        errors.append("a knowledge source is listed twice")
+    for k in kn:
+        if not isinstance(k, str) or not k.strip():
+            errors.append("knowledge sources must be non-empty strings")
+            continue
+        parts = k.replace("\\", "/").split("/")
+        if Path(k).is_absolute() or k.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", k) or ".." in parts:
+            errors.append("knowledge source %r must be a path relative to the project, inside it" % (k,))
+    return errors
+
+
+def knowledge_refusal(new):
+    """Knowledge sources a new task names must exist inside the project when it is added."""
+    root = project_root()
+    for t in new:
+        for k in t.get("knowledge") or []:
+            if not isinstance(k, str):
+                continue
+            target = (root / k).resolve()
+            if target != root and root not in target.parents:
+                return "REFUSED: knowledge source %s is outside the project" % k
+            if not target.is_file():
+                return "REFUSED: knowledge source %s is not a file in this checkout" % k
+    return None
+
+
 def penpot_variants(t):
     return [w.split(":", 1)[1] for w in t.get("workflows") or [] if isinstance(w, str) and w.startswith("penpot:")]
 
@@ -389,6 +426,8 @@ def check(tasks):
             errors.append("line %d: 'acceptance' must not be empty" % n)
         if isinstance(t.get("workflows"), list):
             errors += ["line %d: %s" % (n, e) for e in workflow_problems(t)]
+        if isinstance(t.get("knowledge"), list):
+            errors += ["line %d: %s" % (n, e) for e in knowledge_problems(t)]
         if isinstance(t.get("acceptance"), list) and isinstance(t.get("criteria_sha256"), str) \
                 and criteria_hash(t["acceptance"]) != t["criteria_sha256"]:
             errors.append("line %d: acceptance criteria changed after they were recorded (criteria_sha256 mismatch); "
@@ -840,6 +879,10 @@ def cmd_add(path, payload, new=None):
         refusal = workflow_session_refusal([x for _, x in tasks], new)
         if refusal:
             return fail(refusal, EXIT_REFUSED)
+        problems = [e for t in new for e in knowledge_problems(t)]
+        refusal = ("REFUSED: " + "; ".join(problems)) if problems else knowledge_refusal(new)
+        if refusal:
+            return fail(refusal)
         last = max((n for n, _ in tasks), default=0)
         for i, t in enumerate(new, 1):
             for k in MANAGED:
@@ -887,7 +930,7 @@ def cmd_add_task(path, a):
     t = {"id": a.id, "title": a.title, "instructions": a.instructions, "acceptance": a.accept}
     for key, value in (("files", a.file), ("depends_on", a.depends_on), ("checks", a.check),
                        ("constraints", a.constraints), ("gate", a.gate), ("agent", a.agent),
-                       ("workflows", a.workflow)):
+                       ("workflows", a.workflow), ("knowledge", a.knowledge)):
         if value:
             t[key] = value
     if a.risky:
@@ -1828,6 +1871,13 @@ def cmd_evidence(path, tid):
                 else:
                     loc = PLAYBOOKS / (w.split(":", 1)[0] + ".md")
                 lines.append("- %s: %s" % (w, loc.as_posix()))
+        kn = t.get("knowledge") or []
+        if kn:
+            lines += ["", "## Project knowledge the brief named (claims that may be outdated: check each against its "
+                      "source and the code; they add no criteria)", ""]
+            for k in kn:
+                src = project_root() / k
+                lines.append("- %s | %s" % (k, ("sha256 " + file_sha(src)) if src.is_file() else "missing"))
         art = session_dir(path) / "artifacts" / tid
         files = sorted(f for f in art.rglob("*") if f.is_file()) if art.is_dir() else []
         if files or wf:
@@ -1905,6 +1955,8 @@ def main():
     at.add_argument("--risky", action="store_true")
     at.add_argument("--agent")
     at.add_argument("--workflow", action="append", help="a playbook (NAME, penpot:DIRECTION, project:SKILL); repeat")
+    at.add_argument("--knowledge", action="append", help="a project knowledge source the brief names (a path "
+                                                         "relative to the project); repeat, at most 6")
     for name in ("validate", "ready", "summary", "budget"):
         sub.add_parser(name)
     for name in ("show", "show-review", "verify-go", "checks", "evidence", "record-judge"):

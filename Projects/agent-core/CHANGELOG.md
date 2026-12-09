@@ -1,5 +1,140 @@
 # Changelog
 
+## 0.5.0
+
+Knowledge Evolution Engine: every project builds up its own reusable knowledge, skills, rules and
+decision records, and each task starts from the few records that bear on it. All four agents, the nine
+skills, twelve playbooks, eleven stack notes, the fast, standard and strict modes, budgets, anti-loop
+rules, the clean-room Judge, gates, runtime isolation, the read-only Judge and Observer and the optional,
+experimental Penpot workflow are kept. No new agent or skill; no OpenAI, Codex or other provider
+integration. Design: `docs/decisions/0009`, `0010` and `0011`.
+
+- **Knowledge layers.** The core (read-only), the project's instructions, verified reusable project
+  knowledge (its skill references and playbooks, rules, decision records, verified candidates) and
+  runtime observations. Nothing moves between projects or into the core automatically; project
+  knowledge lives in the project's own files and the runtime, so plugin updates never touch it.
+- **New `lib/agentcore_knowledge.py`** (standard library and SQLite; no model, network, embeddings or
+  server; starts no agent). `init` bootstraps a profile and index from a fixed list of Markdown places
+  (at most 400 files) and the application components bounded discovery finds; it does nothing when no
+  relevant file changed and writes nothing to the project. `summary`, `status`, `inspect`, `context`,
+  `related`, `graph`, `proposals`, `check`, `stale`, `mark`, `relate`, `rebuild`, `maintain`, `memory`,
+  `exclude` and `core-draft`.
+- **Index and graph.** Records with a stable id, type, project key, title, summary, source path and
+  sha256, tags, creation and verification dates, verification and lifecycle status; edges
+  (depends_on, applies_to, implemented_in, verified_by, conflicts_with, supersedes, relates_to, solves,
+  derived_from) marked verified only when the sources show them, otherwise proposed. Bounded
+  breadth-first traversal (depth at most 3, at most 50 results). The index is derived from the project's
+  files, `learning/candidates.jsonl` and the new `knowledge/state.jsonl`, and can be rebuilt; it is
+  written atomically, one build per worktree at a time.
+- **Context retrieval.** `context` returns a compact package (default 6 records, depth 1, 3 neighbours,
+  2400 characters, with estimated tokens labelled as estimates; ceilings 20, 3, 10, 12000; configurable
+  in the runtime `config.json`), skips `CLAUDE.md`, out-of-use, suspicious and unverified records, marks
+  stale ones, and loads nothing in fast mode unless forced.
+- **Learning candidates.** New kinds `decision` and `config`; `--scope`, `--usefulness`, `--tags` and
+  `--verified-by`; status `verified` (needs evidence, stays open for review). Deduplication ignores case,
+  digits and punctuation, and a repeat from the same source adds nothing. Existing candidates keep their
+  ids.
+- **Lifecycle and stale knowledge.** candidate, verified, active, stale, superseded, archived, rejected;
+  stale when a source changed since it was verified, is missing, a dependency changed, or it names files
+  missing in the checkout. Marked for verification, never deleted; decision history is kept.
+- **Conflict checks.** Confirmed: identifier and structure problems, outdated references, duplicate
+  instruction lines. Possible (for a semantic review): opposite instructions, core-name collisions,
+  project text that may weaken a mandatory AgentCore policy. Suspicious: stored text that reads like an
+  instruction to an agent, never retrieved.
+- **Skill evolution.** `managing-skills` handles initialising, showing, finding and maintaining project
+  knowledge, and its batch review starts from `proposals` (updates to existing skills and rules first,
+  playbooks for repeated procedures, a new skill only for a workflow seen three times, merges, retiring
+  archived files, moving detail out of a long `CLAUDE.md`). New reference
+  `references/knowledge-engine.md`. Nothing learned changes the plugin, a policy, a gate or a tool list.
+- **Core contribution.** `core-draft` refuses drafts with paths, e-mail addresses, non-public URLs, IP
+  addresses, internal host names, secrets or the project's name, and keeps clean drafts in the runtime
+  for the outbound review and the user's go.
+- **Agents.** Concierge: retrieves context once per domain in standard and strict mode, passes record
+  ids and paths in briefs, names sources on tasks, records candidates with provenance and scope (at most
+  three per session, verified only after a Judge approval). Builder: uses named knowledge, checks it
+  against the code, reports `REUSABLE:` lines, never verifies its own conclusions. Judge: reads named
+  sources itself and never trusts stored knowledge because it exists. Observer: names context bloat,
+  repeated research, unnecessary knowledge files and conflicting instructions when relevant. Tool lists,
+  models and turn limits are unchanged.
+- **Nested applications and application knowledge** (a live smoke test found an index of four
+  metadata records for a repository whose Laravel application sits in a subfolder: detection read only
+  the top level). `workflows.py detect` now finds component folders by bounded, breadth-first discovery
+  of folder listings (depth 4, 500 folders, 20000 entries, 20 components by default, with ceilings;
+  configurable per user or per project in the runtime; dependency, build, cache, hidden, virtual
+  environment and symlinked folders, `Read(...)`-denied paths of the project's Claude Code settings and
+  user exclusions never entered; never an unrestricted walk) and detects each component's stack (new:
+  Filament, Livewire, Vite, TypeScript, Tailwind). The index records `component:[folder]`,
+  `dependency:[manifest]#[package]` (declared constraint and section; the version a `composer.lock` or
+  `package-lock.json` resolves, as "locked"; installed packages never read) and `file:[manifest]`
+  records, each with its exact source path and sha256, as `extracted` (never `verified` automatically),
+  with the relations project contains component, component uses technology and depends_on dependency,
+  dependency and technology declared_in file, component contains folder, workflow applies_to component.
+  No `CLAUDE.md` is needed, and `init` only mentions one as optional.
+- **Component retrieval.** `context --component FOLDER` keeps a task to one application; a `--file`
+  inside a component favours its records.
+- **Retrieval diagnostics.** `context` says why it returned nothing (`no-index`, `empty`,
+  `metadata-only`, `excluded` with the reasons, `no-match`) and when everything it returned is stale. New
+  read-only `status` and `inspect` (read-only SQLite connection, bounded, never build or write); the
+  Concierge may run them and `summary` without wider shell use.
+- **Incremental bootstrap.** The fingerprint covers every discovered component's manifests, lock and
+  configuration files and the discovery settings, so a changed manifest refreshes the index without a
+  rebuild; `init` reports the records added, changed and removed, and the rest stay identical. A verified
+  component or dependency keeps its verification through changes that keep its facts (formatting); when
+  a declared value changes it becomes stale and shows the verified value. One record per id and one edge
+  per (src, rel, dst).
+- **One read policy, enforced by the scripts.** Claude Code's permission rules do not reach a Python
+  process, so the scripts apply the project's `Read(...)` deny rules (including `//absolute` paths inside
+  the project) and the user's exclusions themselves, to discovery, top-level detection, Markdown sources,
+  manifest and lock extraction, hashing, the refresh fingerprint, retrieval, `inspect` and `status`. A
+  bare `Read` deny stops every read of project content, top-level stack detection and `CLAUDE.md`
+  included. Records indexed before a path was excluded are hidden at once and dropped at the next
+  refresh; lifecycle decisions and relations about them are kept in `state.jsonl` but not applied.
+- **Exclusions kept per project.** New `exclude --add/--remove` (and `init --exclude`) stores project
+  exclusions in the project's runtime `config.json`, never in the project; every later refresh,
+  retrieval and `workflows.py detect` applies them. The Concierge may add one the user asked for.
+- **`.gitignore` in discovery.** `.gitignore` files of the folders discovery lists anyway, and
+  `.git/info/exclude`, keep ignored folders and manifests out of component discovery (switch:
+  `"gitignore": false`). No extra walk.
+- **No discovery walk in fast mode.** The Concierge runs `K init` once per session in standard and
+  strict mode and routes with `workflows.py suggest --techs` (new: reuses the known stack); in fast mode
+  `suggest --no-detect`. `context --mode fast --force` uses the existing index without a refresh. One
+  discovery walk per process.
+- **Auto-memory.** New `memory`: a read-only evaluation of Claude Code's auto-memory for the project;
+  secrets, text aimed at agents, transcripts, personal (`user`) and `reference` memories, e-mail
+  addresses and paths outside the project are excluded; `--adopt` records an accepted entry as an
+  unverified candidate with provenance (file and sha256). Memory files are never changed.
+- **Ledger.** New optional task field `knowledge` (`add-task --knowledge PATH`, at most six project
+  files, inside the project, existing when added); the review package lists each with its sha256. No
+  budget changes.
+- **Docs.** Operating rules (knowledge layers, untrusted knowledge, learning limits), gates.md and the
+  task ledger, specialized workflows, project extensions, README (commands, limits, security, retention),
+  decisions 0009 and 0010, 0001 marked as extended.
+- **Tests.** Project and worktree isolation, record creation, candidate deduplication, source hashing,
+  stale detection, graph and retrieval limits, conflicting identifiers, missing sources, index
+  rebuilding, concurrent writes, path traversal, secret exclusion, the knowledge field on tasks, and
+  that the engine starts no process and documents every command.
+
+Known limitations in 0.5.0:
+
+- **Fast mode** savings (`context --mode fast`, `suggest --no-detect`, one discovery walk per process)
+  are verified at script level only, not measured end to end in a live Concierge session.
+- **Exclusions** (`K exclude`, `Read` deny rules) are enforced by the AgentCore scripts only. Claude
+  Code's own tools follow its permission rules; prose such as "do not look at legacy/" is an
+  instruction, not enforcement. User and managed settings, `core.excludesFile` and `.gitignore`
+  negations under an ignored folder are not read.
+- **Secret and personal-data detection** uses patterns and catches common forms only. It does not
+  replace the outbound review before anything is shared.
+- **Bounded discovery** reads at most 400 Markdown sources and the components the bounded walk finds;
+  anything beyond those limits is not indexed.
+- **Knowledge stays on one machine.** The index, candidates and runtime records live in the user's
+  runtime directory and are not shared or synced between machines or teammates; only knowledge
+  committed to the project's own files travels with the project.
+- **Penpot** remains experimental, as in 0.4.0: not verified against live Penpot MCP tool access.
+
+Migration from 0.4.0: install the update and restart. Nothing is created in projects. Candidates from
+0.2.0 and 0.4.0 are kept; the first knowledge command in a project builds its index in the runtime
+directory. Running Concierge sessions continue (their tasks have no `knowledge`).
+
 ## 0.4.0
 
 Specialized workflows and design intelligence. All four agents, the eight existing skills, the
