@@ -89,6 +89,28 @@ appending, inserting or importing function. A script that does is a write, whate
 - The reverse direction in the same session, or a second audit: the ledger refuses; it is a new
   session the user asks for.
 
+## In a product delivery
+When a delivery (product-delivery playbook) uses Penpot for its UX or UI stage, each Penpot task is
+still one of the three variants above, with the same gates:
+- UX maps, wireframes and UI boards, components and design tokens created or changed in the file are
+  `code-to-design` work: gated outbound, the change plan shown and approved. Keep scripts small (one
+  board or token set per script) and confirm each write with a read-only call; do not rely on an
+  export alone.
+- Design-to-code reads the approved boards and tokens; the delivery's UI version must be approved first.
+- Exports of the boards in scope are evidence: `D evidence add DID --kind design-export --source
+  penpot-export`; record the stage with `--origin penpot:[direction]`.
+- One direction at a time: the delivery refuses a stage version whose Penpot direction reverses the
+  previous one without the user's words, on top of the ledger's one-direction-per-session rule. Never
+  run a design-to-code-to-design loop.
+- Remote Penpot MCP cannot export to local files (official documentation): exports then come from the
+  user, or the criterion is BLOCKED.
+- Penpot not connected: wireframes as SVG or HTML previews, screenshots and the project's own assets,
+  recorded with `--origin local`. Say in one line that Penpot was not used.
+
+Capabilities were checked against the official Penpot MCP documentation (help.penpot.app/mcp) for
+0.7.0: the same six tools, local and remote modes; tokens can be read and created through the MCP
+server. Check it again before changing this playbook's tool policy.
+
 ## Rollback
 Penpot's version history or the duplicate the user made before the go. AgentCore does not undo
 design changes by script; the user restores the version.

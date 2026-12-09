@@ -36,6 +36,10 @@ Read, Grep, Edit; the project's declared test command, limited to the affected t
    meaningful RED, not an import or environment error); regression tests may pass, and a behaviour
    test that already passes is investigated, never forced to fail.
 
+7. In a product delivery, tests verify the use cases (`../delivery/use-cases.md`): expected results and
+   failure cases from the use-case file, test names carry the use-case id, and each result is recorded
+   per use case with its evidence (`../delivery/qa-evidence.md`).
+
 ## Acceptance criteria (template)
 - [test file] covers [behaviour]: expected case, invalid case, [edge].
 - A regression test reproduces [bug] with [input] and passes after the fix.

@@ -51,6 +51,10 @@ contrast` and `tokens`/`tokens-diff`; Penpot only through penpot.md.
 - The Judge reads the spec or prototype and the audit; it checks findings against their evidence and
   ignores preferences.
 
+## In a product delivery
+For a delivery's UX or UI stage, also read only the stage's reference: `../delivery/ux-mapping.md`
+(UX), `../delivery/brand-system.md` (UI), and the approval rules in `product-delivery.md`.
+
 ## Stop conditions
 - No source of truth and no target named: ASK_USER.
 - Penpot named but unavailable: say so in one line and continue from code and screenshots.

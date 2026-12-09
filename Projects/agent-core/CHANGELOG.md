@@ -1,5 +1,102 @@
 # Changelog
 
+## 0.7.0
+
+Product delivery: a bounded lifecycle from client requirements and meeting transcripts through
+research, UX, UI, use cases, implementation, functional and visual QA, delivery evidence and an
+optional demo code freeze, in the smallest profile that fits. All four agents, the nine skills, the
+twelve playbooks of 0.6.0, eleven stack notes, the fast, standard and strict modes, budgets, anti-loop
+rules, user intent and requirement revisions, adaptive verification, the two-stage Blind Judge, Review
+Arbitration, the Observer's ORCHESTRATION mode, rejection analytics, instruction distillation, the
+Knowledge Engine and graph, project skill evolution, exclusions, runtime isolation, every approval gate,
+the read-only Judge and Observer and the experimental, optional Penpot workflow are kept. No new agent
+or skill; no OpenAI, Codex or other provider integration; no infrastructure governance (0.8.0). Design:
+`docs/decisions/0014`; playbook: `skills/specialized-workflows/references/workflows/product-delivery.md`.
+
+- **One playbook, seven stage references.** `product-delivery` is the thirteenth playbook, routed by
+  `W suggest` ("build the dashboard from this transcript", "redesign our website", "freeze the demo").
+  Stage detail lives in `references/delivery/` (requirements, research, ux-mapping, brand-system,
+  use-cases, qa-evidence, demo-freeze), each read only when its stage is next. The `ux-ui`, `qa`,
+  `visual-qa` and `penpot` playbooks point to them in a few lines.
+- **Profiles.** QUICK CHANGE (implementation and a check; usually no record), FEATURE DELIVERY
+  (requirements, UX, UI, use cases, implementation, functional and visual QA), FULL PRODUCT (every
+  stage but the demo freeze). `D profile --text` suggests the smallest deterministically; the user's
+  choice wins. Profiles complement the execution modes; fast mode loads no delivery context.
+- **Delivery record** (`lib/agentcore_delivery.py`, `D`): per project and worktree in the runtime.
+  Twelve stages with dependencies (a skipped stage passes its dependencies through); each recorded
+  version is copied and hashed and bound to the approved requirements it covers (`--covers`) and the
+  versions it builds on. Draft, approved and superseded versions stay apart; `D approve` needs the
+  user's words and the sha256 prefix of the version shown, and never covers a later version. A newly
+  approved requirements revision invalidates only stages covering a changed requirement and their
+  dependents; identical output is UNCHANGED; replacing complete, current output needs `--reason`;
+  `D check` says REUSE or RUN; `D next` lists ready work, urgent deliveries first; `D defer`, `D block`
+  and `D resume` record why work waits.
+- **Requirements from transcripts.** `REQ:` lines labelled stated (with a source), approved (with the
+  user's approval), assumption, open, recommendation or out-of-scope, with optional `ACCEPT:` criteria.
+  Quotes over 300 characters and transcript-sized files are refused; instruction-like text is flagged
+  as data. Only the extraction is kept, never the transcript.
+- **Use cases** (`## UC-1` with ten fields) are validated against the approved requirements (in scope,
+  existing ids) and, once implementation started, change only with a new requirements revision or the
+  user's words.
+- **Evidence.** `D evidence add` records a file's sha256, kind, result (passed, failed, blocked,
+  not-run, not-applicable), use case or requirement, source, environment, browser, viewport, device
+  kind (real-device, real-browser, simulated), matrix cell, capture time only when known, limitation
+  and redaction. States are computed: current, changed, missing, outdated (the project changed after a
+  build-bound capture), superseded (its use case changed), illustrative (a mockup: never passed).
+  Results per use case come only from current evidence. `D evidence verify` records who checked it.
+  The compatibility matrix (`D matrix`) is at most 8 cells by default, more only with the user's words,
+  24 at most.
+- **Read policy.** The delivery script applies the same read policy as the knowledge engine: the
+  project's Read() deny rules (a bare Read denies everything) and the user's exclusions (`K exclude`).
+  The project snapshot never reads or hashes a hidden file (it counts them as `hidden_by_policy`);
+  `D record --file`, `D validate` and `D evidence add` refuse a hidden project path or a folder holding
+  one; a recorded file or evidence that becomes hidden later is reported, not re-read.
+- **Readiness.** `D readiness` reports approved scope, assumptions, stages, use-case results, evidence,
+  matrix coverage, known defects, untested scenarios, blocking issues and recommendations, and keeps
+  development completion, customer acceptance (not recorded) and production release (not assessed)
+  apart. `D record DID evidence` keeps the report.
+- **Demo freeze.** `D freeze` (the user's words; verified work first) records project, worktree,
+  branch, commit, file hashes, requirements revision, evidence and known defects; `D freeze-check`
+  reports MISMATCH with the changed files; `D unfreeze` keeps the record. A record, not a lock: nothing
+  is committed, locked or deployed.
+- **Ledger.** `add-task --delivery DID:STAGE` (refused in fast mode) binds a task to the delivery's
+  approved requirements revision; `T brief` names the delivery handoff (`D brief`: approved
+  requirements, design inputs by path, the relevant use cases); `T evidence` adds a "Product delivery"
+  section for the Judge; `T audit` reports a newer approved revision or a mismatched freeze for open
+  tasks. Gates, budgets, the Judge and the anti-loop rules are unchanged.
+- **Agents.** Concierge: the `D` alias and one paragraph (7 lines). Executor: may run the delivery brief
+  line `T brief` prints. Judge: how to read the "Product delivery" section (3 lines). Observer:
+  unchanged. Judge and Observer keep Read, Glob and Grep only.
+- **Knowledge.** New learning-candidate kinds `research` (needs a source; optional `--review-after`,
+  90 days by default through `D research add`), `design` and `brand`. Research is indexed by the
+  knowledge engine with its review date; `D research find` reports current or REVIEW DUE so a category
+  is not researched again while current. Brand and client material stays in its project.
+- **Penpot.** Capabilities re-checked against the official Penpot MCP documentation: the same six
+  tools; remote mode cannot export to local files. Tool grants and gates are unchanged; the playbook
+  adds the delivery use (boards, tokens, exports as evidence, small scripts confirmed by a read) and a
+  local fallback, and the delivery refuses a reversal of the Penpot direction without the user's words.
+- **Context size** (characters / 4, estimated, not measured tokens): start-of-session load, prompt plus
+  preloaded skills, Concierge ~11.9k -> ~12.3k (+2.9%), Executor ~4.8k -> ~4.9k (+1.9%), Judge ~4.2k ->
+  ~4.3k (+3.5%), Observer ~3.9k -> ~3.9k (+1.9%, the operating rules only). On demand: the playbook
+  ~2.2k, one stage reference ~0.45k-1.2k.
+- **Migration.** Nothing to migrate; nothing is rewritten. Sessions from 0.6.0 continue (no `delivery`
+  field, no "Product delivery" section). Deliveries exist only once started.
+- **Tests.** 25 new deterministic tests (profiles, stage dependencies, drafts and approvals, reuse,
+  deferral and priority, requirement provenance, briefs, invalidation, use cases, evidence and its
+  invalidation, the matrix, the freeze, ledger binding, gates and budgets, fast mode, isolation, Penpot,
+  research and knowledge, brand rules, no network, layout, the read policy); the manifest test now expects 0.7.0 and
+  thirteen playbooks.
+- **Known limitations.** Nothing of 0.7.0 has run in a live agent session yet; the deterministic tests
+  cover the scripts' logic only, with synthetic fixtures (no real transcript, project, browser or
+  Penpot file). Extraction, research, UX and UI quality, evidence content (a capture is what it claims)
+  and the choice of stages remain instructions. No real browser, device or video verification has
+  been performed: browser, viewport, device and recording fields are metadata the caller supplies, and
+  AgentCore does not capture or inspect screenshots or recordings itself. The Penpot integration
+  remains experimental and unverified against live Penpot MCP access. The project snapshot hashes every
+  tracked and untracked file the read policy allows on each status, readiness or freeze check, which
+  can be slow on very large repositories (at most 20000 files). The freeze is a record, not a lock.
+  Tests ran on Windows only.
+
 ## 0.6.0
 
 Quality and intent: the pipeline keeps to what the user actually asked for, the Builder verifies its

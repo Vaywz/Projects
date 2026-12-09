@@ -1,6 +1,6 @@
 ---
 name: specialized-workflows
-description: In a project using the agent-core plugin, the router to domain playbooks - architecture, backend, frontend, UX/UI design, database, QA, DevOps, security, performance, technical SEO, visual QA and an optional Penpot design workflow - with technology detection from the project's configuration files and acceptance-criteria templates. Use when a task is clearly one of these kinds of work ("add an API endpoint", "make this page responsive", "write the migration", "fix the canonical tags", "harden the nginx config", "compare the build with the Penpot design") to load only the one or two playbooks it needs. Not for typos, read-only questions, or work a project skill already covers. The Concierge routes with it; the Builder follows the playbooks it names and the Judge reads their verification notes.
+description: In a project using the agent-core plugin, the router to domain playbooks - architecture, backend, frontend, UX/UI design, database, QA, DevOps, security, performance, technical SEO, visual QA, an optional Penpot design workflow and product delivery (client requirements and meeting transcripts through UX, UI, use cases, QA, delivery evidence and a demo freeze, in the smallest profile that fits) - with technology detection from the project's configuration files and acceptance-criteria templates. Use when a task is clearly one of these kinds of work ("add an API endpoint", "make this page responsive", "write the migration", "fix the canonical tags", "harden the nginx config", "compare the build with the Penpot design", "build the dashboard from this meeting transcript", "freeze the demo") to load only the one or two playbooks it needs. Not for typos, read-only questions, or work a project skill already covers. The Concierge routes with it; the Builder follows the playbooks it names and the Judge reads their verification notes.
 ---
 
 # Specialized workflows
@@ -69,8 +69,18 @@ per specialization, no extra invocation and no separate budget.
 | `seo` | metadata, canonicals, indexability, structured data, multilingual consistency |
 | `visual-qa` | optional visual verification against screenshots, design exports or tokens |
 | `penpot` | optional: design-to-code, code-to-design or audit of one named Penpot file |
+| `product-delivery` | a product built or substantially changed for a client: profiles, stages, approvals, evidence |
 
-Files: `references/workflows/[name].md`; stack notes: `references/stacks/[name].md`.
+Files: `references/workflows/[name].md`; stack notes: `references/stacks/[name].md`; product-delivery
+stage references: `references/delivery/[stage].md`, read one at a time, only for the stage at hand.
+
+## Product delivery is opt-in by size
+
+`product-delivery` applies only to product work (a new site, app, dashboard or CRM, a redesign, a
+feature from client requirements or a transcript, a demo to keep stable). It picks the smallest profile
+(quick change, feature delivery, full product) and only the stages the task needs; a quick change
+usually needs no delivery record at all. Its state script (`lib/agentcore_delivery.py`) reuses complete
+stages, invalidates only what a changed requirement or input affects, and never loads in fast mode.
 
 ## Design checks (read-only, registrable as Judge checks)
 

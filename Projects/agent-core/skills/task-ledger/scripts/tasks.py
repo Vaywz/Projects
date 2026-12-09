@@ -28,7 +28,7 @@ Session
 Tasks  (all take --ledger PATH)
   add-task ID --title T --instructions I --accept A [--accept A ...] [--file P ...] [--depends-on ID ...]
            [--check CMD ...] [--constraints C] [--gate outbound|inbound|setup] [--risky] [--agent NAME]
-           [--workflow NAME ...] [--knowledge PATH ...]
+           [--workflow NAME ...] [--knowledge PATH ...] [--delivery DID:STAGE]
                                  append one task from flags (agents add tasks this way: Claude Code's
                                  shell check refuses commands with braces and quotes, i.e. inline JSON)
   add -|JSON                     append task(s) as JSON, all or nothing (for scripts)
@@ -147,7 +147,8 @@ OPTIONAL = {"agent": str, "depends_on": list, "files": list, "checks": list, "co
             "shown": dict, "approval": dict, "history": list, "observer": list, "criteria_sha256": str,
             "invocations": list, "judge": list, "evidence_records": list, "failures": list, "retries": list,
             "stop_reason": str, "revision": int, "revisions": list, "bindings": list, "superseded": list,
-            "arbitrations": list, "builder_reports": list, "loop_stops": list, "follow_up": list}
+            "arbitrations": list, "builder_reports": list, "loop_stops": list, "follow_up": list,
+            "delivery": dict}
 MANAGED = ("attempts", "result", "updated", "payload", "review", "shown", "approval", "history", "observer",
            "criteria_sha256", "invocations", "judge", "evidence_records", "failures", "retries", "stop_reason",
            "revision", "revisions", "bindings", "superseded", "arbitrations", "builder_reports", "loop_stops",
@@ -988,6 +989,9 @@ def cmd_add(path, payload, new=None):
         refusal, code = quality_refusal(path, b, [x for _, x in tasks], new)
         if refusal:
             return fail(refusal, code)
+        refusal = delivery_refusal(b, new)
+        if refusal:
+            return fail(refusal, EXIT_REFUSED if refusal.startswith("REFUSED: fast") else 1)
         last = max((n for n, _ in tasks), default=0)
         for i, t in enumerate(new, 1):
             for k in MANAGED:
@@ -1054,6 +1058,44 @@ def quality_refusal(path, b, existing, new):
     return None, 0
 
 
+def delivery_module():
+    import agentcore_delivery  # the plugin's own module (lib/), loaded only for tasks of a product delivery
+    return agentcore_delivery
+
+
+def delivery_refusal(b, new):
+    """A task of a product delivery (--delivery DID:STAGE) binds to the delivery's approved requirements revision.
+    Never in fast mode: fast work loads no delivery context."""
+    for t in new:
+        ref = t.get("delivery")
+        if ref is None:
+            continue
+        if b.get("mode") == "fast":
+            return ("REFUSED: fast mode loads no product-delivery context; a delivery task needs mode standard or "
+                    "strict")
+        if not isinstance(ref, str):
+            return "REFUSED: --delivery is DID:STAGE"
+        dm = delivery_module()
+        try:
+            binding = dm.ledger_binding(ref)
+        except (dm.Refused, PlaceError) as e:
+            return str(e)
+        binding["bound"] = now()
+        t["delivery"] = binding
+    return None
+
+
+def delivery_facts(t):
+    """(package lines, audit findings) for a task of a product delivery; nothing for any other task."""
+    if not isinstance(t.get("delivery"), dict):
+        return [], []
+    dm = delivery_module()
+    try:
+        return dm.ledger_facts(t["delivery"])
+    except (dm.Refused, PlaceError, OSError, ValueError) as e:
+        return ["- the delivery record could not be read: %s" % e], []
+
+
 def duplicate_of(existing, t):
     """An existing, not cancelled task with the same title and the same criteria or instructions, or None."""
     if not isinstance(t.get("title"), str):
@@ -1095,7 +1137,8 @@ def cmd_add_task(path, a):
     for key, value in (("files", a.file), ("depends_on", a.depends_on), ("checks", a.check),
                        ("constraints", a.constraints), ("gate", a.gate), ("agent", a.agent),
                        ("workflows", a.workflow), ("knowledge", a.knowledge), ("verify", a.verify),
-                       ("verify_reason", a.verify_reason), ("intent", a.intent), ("revises", a.revises)):
+                       ("verify_reason", a.verify_reason), ("intent", a.intent), ("revises", a.revises),
+                       ("delivery", a.delivery)):
         if value:
             t[key] = value
     if a.risky:
@@ -2283,6 +2326,11 @@ def cmd_evidence(path, tid):
             for r in reports:
                 lines.append("- the Builder's report: %s (sha256 %s, %s)" % (resolve(r["path"]).as_posix(),
                                                                            r["sha256"], file_state(r)))
+        dlines, _ = delivery_facts(t)
+        if dlines:
+            lines += ["", "## Product delivery (facts from the delivery record; hashes and states computed by the "
+                      "script. Illustrative, changed, missing or outdated evidence proves nothing; a simulated viewport "
+                      "is not a physical device; they add no criteria)", ""] + dlines
         lines += ["", "## Not included", "",
                   "The Executor's own account of its work (its summary, self-assessment and claims) and any earlier "
                   "Judge verdict are deliberately not part of this package."]
@@ -2481,6 +2529,13 @@ def cmd_brief(path, tid):
              "", "## Task instructions (the Concierge's wording; the user's words below prevail)", "", t["instructions"]]
     if t.get("constraints"):
         lines += ["", "Constraints: " + t["constraints"]]
+    dl = t.get("delivery")
+    if isinstance(dl, dict):
+        lines += ["", "Product delivery %s, stage %s, planned on approved requirements r%s: run `python3 -I -B "
+                  "\"${CLAUDE_PLUGIN_ROOT}/lib/agentcore_delivery.py\" brief %s --stage %s` for the requirements, "
+                  "design inputs and use cases this task needs (references, not whole documents)"
+                  % (dl["delivery"], dl["stage"], dl.get("requirements"), dl["delivery"], dl["stage"])]
+        lines += [l for l in delivery_facts(t)[0] if "CHANGED" in l]
     lines += ["", "## Acceptance criteria (revision %d)" % revision_of(t), ""]
     lines += ["- C%d: %s" % (n, a) for n, a in enumerate(t["acceptance"], 1)]
     lines += [""] + intent_lines(path, session_meta(path), t)
@@ -2897,6 +2952,8 @@ def cmd_audit(path):
         if orchestration_open(t):
             last = [r for r in t.get("observer") or [] if r.get("mode") == "orchestration"][-1]
             findings.append("%s: Observer orchestration correction open: %s" % (t["id"], last.get("line")))
+        if t["status"] not in TERMINAL:
+            findings += ["%s: %s" % (t["id"], f) for f in delivery_facts(t)[1]]
         if t["status"] == "done" and t.get("verify") in TEST_PROFILES \
                 and not str(verification_state(t)).endswith("complete"):
             findings.append("%s is done; %s: never report it as test-first work" % (t["id"], verification_state(t)))
@@ -2956,6 +3013,8 @@ def main():
     at.add_argument("--verify-reason", help="for tdd or strict: the user's words or project rule that allows tests")
     at.add_argument("--intent", action="append", help="an intent record (U2, A1) the task comes from; repeat")
     at.add_argument("--revises", help="a done task this follow-up changes (with --intent naming the user's words)")
+    at.add_argument("--delivery", help="DID:STAGE: the product delivery and stage this task works on (not in fast "
+                                       "mode); binds it to the delivery's approved requirements revision")
     for name in ("validate", "ready", "summary", "budget", "audit"):
         sub.add_parser(name)
     for name in ("show", "show-review", "verify-go", "checks", "evidence", "record-judge", "brief", "record-builder",

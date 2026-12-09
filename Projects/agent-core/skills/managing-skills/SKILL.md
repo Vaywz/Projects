@@ -147,9 +147,13 @@ of a larger piece of work, never one by one:
 Candidates from Concierge sessions include verified requirement misunderstandings
 (`misunderstanding`), verification approaches and test patterns that worked (`verification`),
 recurring Judge findings (`review-finding`) and orchestration decisions that proved wrong
-(`orchestration`). Each holds one or two general sentences with its provenance and verification
-status, never a conversation, a log or personal data. Do not rewrite a skill after every rejection:
-batch them here.
+(`orchestration`). Product deliveries add sourced research findings with a review date (`research`),
+validated UX/UI patterns, components, journeys and accessibility fixes (`design`) and approved
+brand-system conventions (`brand`). Each holds one or two general sentences with its provenance and
+verification status, never a conversation, a transcript, a log or personal data. Brand and client
+material stays project knowledge: it never becomes a core proposal. Prefer a line in an existing
+project skill or reference over a new skill; never one skill per screen, component or use case. Do not
+rewrite a skill after every rejection: batch them here.
 
 ## Review patterns and instruction maintenance
 

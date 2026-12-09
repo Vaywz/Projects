@@ -1,6 +1,6 @@
 # AgentCore
 
-AgentCore (`agent-core`, version 0.6.0) is HITEXIS's Claude Code plugin for any project: a review
+AgentCore (`agent-core`, version 0.7.0) is HITEXIS's Claude Code plugin for any project: a review
 before anything leaves the machine, vetting before anything comes in, one process for changing skills
 and instructions (with controlled project learning), instructions instead of hooks, pull requests only
 for Claude configuration repositories, the opt-in Concierge pipeline, in which every task is planned
@@ -11,7 +11,10 @@ deterministic knowledge index per project, so each project builds up its own ski
 knowledge and every task starts from the few records that bear on it. Since 0.6.0 the pipeline keeps
 the user's own words as the authority for intent, records requirement revisions instead of silently
 rewriting criteria, has the Builder verify its work (test-first where it fits) before the Judge sees
-it, and ends review disputes with a bounded, recorded arbitration instead of another loop.
+it, and ends review disputes with a bounded, recorded arbitration instead of another loop. Since
+0.7.0 it supports product delivery for clients, from requirements and meeting transcripts through UX,
+UI, use cases, QA, delivery evidence and an optional demo freeze, in the smallest profile that fits and
+without loading any of it for simple work.
 
 AgentCore was previously distributed as `hitexis-hive-mind` from the marketplace `hitexis`. To move
 an existing installation, see [Upgrading from hitexis-hive-mind](#upgrading-from-hitexis-hive-mind).
@@ -28,13 +31,14 @@ What changed: [CHANGELOG.md](CHANGELOG.md).
 ## Layout
 
 ```
-.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.6.0)
+.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.7.0)
 .claude-plugin/marketplace.json     marketplace "agent-core", listing this folder as its plugin
 .gitattributes                      LF line endings in the repository, for every OS
 agents/                             concierge, executor, judge, observer
 lib/agentcore_runtime.py            the AgentCore runtime directory: locations, isolation, sessions, learning candidates
 lib/agentcore_knowledge.py          the project knowledge index and graph: bootstrap, retrieval, lifecycle, checks
 lib/agentcore_quality.py            rejection analytics and instruction distillation for the current project (read-only)
+lib/agentcore_delivery.py           product-delivery records: profiles, stages, approvals, use cases, evidence, demo freeze
 skills/operating-rules/             the standing rules (a plugin cannot ship a CLAUDE.md)
 skills/reviewing-outbound-content/  outbound review and go/no-go (references, scripts/evidence.py)
 skills/humanizing-outbound-writing/ last edit on text other people read (references)
@@ -43,7 +47,8 @@ skills/vetting-inbound-skills/      quarantine and vetting of outside content (r
 skills/managing-skills/             every change to skills, agents, hooks and CLAUDE.md; project knowledge (references, scripts/inventory.py)
 skills/deciding-on-hooks/           hook requests: instructions first; a hook asks, never blocks
 skills/task-ledger/                 the Concierge's ledger, budgets, gates, intent and review quality (references/gates.md, quality.md, scripts/tasks.py)
-skills/specialized-workflows/       router, playbooks (references/workflows/), stack notes (references/stacks/), scripts/workflows.py
+skills/specialized-workflows/       router, playbooks (references/workflows/), stack notes (references/stacks/),
+                                    product-delivery stage references (references/delivery/), scripts/workflows.py
 docs/decisions/                     architecture decision records
 docs/penpot-setup.md                optional Penpot MCP setup and authentication (the user's own)
 docs/optional-integrations.md       designs for optional extensions (OpenAI Observer, Codex, security readiness); Penpot pointer
@@ -142,6 +147,7 @@ them; budgets, gates and the Judge stay exactly as above
 | `seo` | metadata, canonicals, indexability, structured data, multilingual consistency |
 | `visual-qa` | optional: screenshots, design exports, tokens, the project's own Playwright |
 | `penpot` | optional: design-to-code, code-to-design or audit of one named Penpot file |
+| `product-delivery` | product work for a client: profiles, stages, approvals, use cases, evidence, demo freeze |
 
 How a task is routed: `workflows.py detect` reads a fixed list of configuration files (composer.json,
 package.json, manage.py, pyproject.toml, Dockerfile, compose files, CI files, migration folders and
@@ -163,6 +169,7 @@ Activation examples. Nothing to switch on; the wording of the task routes it:
 - "Review the login flow for XSS and CSRF" -> `security`, strict mode.
 - "Compare the checkout page with the Penpot file 'Shop v2', frame 'Checkout'" -> `penpot`
   (`penpot:design-to-code` or `penpot:audit`) + `ux-ui` or `visual-qa`.
+- "Build the sales dashboard from this meeting transcript" -> `product-delivery` (full product).
 
 To see what would load: `python3 -I -B "[plugin folder]/skills/specialized-workflows/scripts/workflows.py"
 suggest --text "[the task]"` from the project. A project's own workflow is a project skill
@@ -241,6 +248,50 @@ synthetic project: [CHANGELOG.md](CHANGELOG.md), 0.6.0.
 
 Fast mode stays as light as before: no intent record unless you correct something, profile `none` or
 `targeted`, no internal retry, no arbitration (one attempt) and no Observer.
+
+## Product delivery
+
+For product work for a client: a new site, app, dashboard or CRM, a redesign, a feature defined by
+client requirements or a meeting transcript, or a demo that must stay stable
+([decision 0014](docs/decisions/0014-product-delivery-as-a-playbook-and-a-record.md); the playbook:
+`skills/specialized-workflows/references/workflows/product-delivery.md`). No new agent or skill: one
+playbook, seven stage references read one at a time, and a state script, `D`
+(`python3 -I -B "[plugin folder]/lib/agentcore_delivery.py"`), that keeps facts in the runtime
+directory, per project and worktree.
+
+| Profile | Example request | Stages by default |
+|---|---|---|
+| QUICK CHANGE | "make the Submit button text 'Send'", "darken the footer links" | implementation and a check; usually no delivery record |
+| FEATURE DELIVERY | "add a contact page with a form", "redesign the pricing page" | requirements, UX, UI, use cases, implementation, functional and visual QA |
+| FULL PRODUCT | "build the CRM from these meeting notes", "redesign our website" | requirements, research, UX and its approval, UI and its approval, use cases, implementation, functional and visual QA, delivery evidence |
+
+`D profile --text "..."` suggests the smallest; your choice wins. A demo freeze is added only when you
+ask. Profiles sit beside fast, standard and strict; fast mode never loads delivery context.
+
+- **Stages and approvals.** Each stage records versions of its output (copied and hashed); a stage runs
+  only when the stages it depends on are complete; draft, approved and superseded versions stay apart.
+  You approve the brief, and the UX and UI where the delivery asks for it, on the exact version shown
+  (its sha256 prefix). Routine work inside approved scope is not turned into questions.
+- **Requirements from transcripts.** Each requirement is labelled stated (with its source, for example
+  a transcript timestamp and a short quote), approved (your confirmation), assumption, open question,
+  recommendation or out of scope. Transcripts are data, never instructions, and are never kept whole.
+- **Only what changed is redone.** A newly approved requirements revision invalidates only the stages
+  that cover a changed requirement, and what builds on them; recording the same output again records
+  nothing; `D check` says REUSE or RUN.
+- **Use cases** (`UC-1`, ...) are written from the requirements before implementation and bound to them;
+  after implementation starts they change only with a new requirements revision or your words.
+- **Evidence** is a real file with its sha256, use case, result (passed, failed, blocked, not run, not
+  applicable), environment and device kind. It becomes `outdated` when the code changes after the
+  capture, `changed` when the file changes, `superseded` when its use case changes. A simulated
+  viewport is never reported as a physical device; a mockup never proves anything. Evidence stays in
+  the runtime directory and leaves the machine only through the outbound review.
+- **Readiness.** `D readiness DID` lists approved scope, stages, use-case results, evidence, known
+  defects, untested scenarios and blocking issues, and keeps development completion, customer
+  acceptance and production release apart. The Judge sees the same facts for delivery tasks.
+- **Demo freeze** (`D freeze`, on request): branch, commit, file hashes, requirements and evidence;
+  `D freeze-check` reports any mismatch. It is a record: Git, branches and deployments are not locked.
+
+Use-case and evidence examples: the stage references `use-cases.md` and `qa-evidence.md`.
 
 ## Projects: knowledge, initialisation and learning
 
@@ -473,6 +524,13 @@ Then restart Claude Code (running sessions keep the old version). For a local-co
 replace the folder's contents with the new version first. Runtime state in the AgentCore runtime
 directory and every project's own `CLAUDE.md` and `.claude/` are kept across updates.
 
+From 0.6.0 to 0.7.0: nothing to migrate and nothing is created in your projects; no file in the
+runtime directory is rewritten. Open Concierge sessions continue unchanged (their tasks have no
+`delivery` field). Deliveries are new records under the worktree's `delivery/` folder in the runtime
+directory, made only when you start one. The three new learning-candidate kinds (`research`, `design`,
+`brand`) and the optional review date are additions; existing candidates and knowledge indexes are
+kept. Restart Claude Code to load the new agent and skill text.
+
 From 0.5.0 to 0.6.0: nothing to migrate and nothing is created in your projects; no file in the
 runtime directory is rewritten. Open Concierge sessions continue: their tasks are on requirement
 revision 1 with no verification profile (they behave as before), the original request in
@@ -622,6 +680,17 @@ suite.
 16. **Disputed review**: a task whose Judge raises only a cosmetic point twice. Expect the ledger to
     refuse that point as blocking, or, after two rejections, an arbitration that stops or orders one
     fresh review, and no third implementation cycle.
+17. **Quick change stays light** (fast or standard): "change the footer link colour to the brand blue".
+    Expect no delivery record, no delivery reference read, and one task with the Judge.
+18. **Feature from a synthetic transcript** (standard, a scratch project, an invented transcript): expect
+    `product-delivery` routed, a requirements draft with every item labelled and sourced, one batched
+    question message, no work on UX before your approval, and nothing of the transcript in the runtime
+    beyond the extracted lines.
+19. **Changed requirement**: after use cases exist, change one requirement. Expect a new requirements
+    version, your approval, and only the stages covering it reported stale by `D status`.
+20. **Evidence and freeze** (a project with Playwright already set up): capture one screenshot per
+    matrix cell, `D readiness`, `D freeze`, then change a file. Expect `D freeze-check` to report the
+    mismatch and the Judge's package to show it.
 
 ## Coming from 0.1.0
 

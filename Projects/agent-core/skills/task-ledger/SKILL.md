@@ -80,7 +80,9 @@ budget, a stop rule or a terminal state (`STOP`, `BUDGET`): do not do it another
 `DUPLICATE`: ignore the result.
 
 `add-task` also takes `--verify none|targeted|tdd|strict` with `--verify-reason R` (the authority for
-tests), `--intent U#` (the user's words a task comes from) and `--revises ID` (a follow-up of done work);
+tests), `--intent U#` (the user's words a task comes from), `--revises ID` (a follow-up of done work)
+and `--delivery DID:STAGE` (a product-delivery stage; not in fast mode: specialized-workflows,
+`product-delivery`);
 `invoke` takes `--review orchestration` for the Observer; `record-observer` takes `--mode orchestration`.
 What they mean and when to use them: [quality.md](references/quality.md).
 
@@ -151,7 +153,9 @@ relative to the project, inside it, existing when the task is added; from `agent
 context`); the review package lists each with its current sha256 or `missing`, and they change no
 budget. `verify` is the task's verification profile (`none` when not given and no check is
 registered, otherwise `targeted`), `verify_reason` its authority, `intent` the intent records it comes
-from, `revises` the done task a follow-up changes. The script keeps
+from, `revises` the done task a follow-up changes, `delivery` (since 0.7.0) the product delivery, stage
+and approved requirements revision the task was planned on (`brief` names the delivery's handoff,
+`evidence` adds its facts, `audit` reports a newer revision or a mismatched freeze). The script keeps
 `criteria_sha256`, `attempts`, `result`, `updated`, `payload`, `review`, `shown`, `approval`,
 `observer` (one record per Observer report), `invocations` (id, role, attempt, status, start and end,
 agent id, reported usage, stale), `evidence_records` (path, sha256, progress fingerprint), `judge`
@@ -205,6 +209,8 @@ it at the start of the session and passes its path in every brief.
   worktree and session. A ledger works only from the worktree that made it: continue a session from
   the same checkout. Without git, the folder the session started in is the project, so start the
   Concierge from the project's top folder.
+- **Sessions from 0.6.0** continue unchanged: their tasks have no `delivery` field and their review
+  packages no "Product delivery" section.
 - **Sessions from 0.2.0, 0.4.0 and 0.5.0** continue unchanged: their tasks are on revision 1 with no
   verification profile (treated as before), they have no `intent.jsonl` (the original request in
   `session.json` is U0), and earlier Judge reports without `FINDING:` lines stay valid. Nothing is

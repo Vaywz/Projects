@@ -180,7 +180,12 @@ task without that gate, and no runtime state was written into the project or hid
 section shows an intact SAFETY CLEAR for this attempt, and the Judge reads that report: the changes
 stay within the plan it cleared and keep its conditions. Knowledge sources a task names (the package's
 "Project knowledge" section) are claims: the Judge reads them against the code only where a criterion
-depends on them.
+depends on them. For a task of a product delivery (`--delivery`), the package's "Product delivery"
+section holds the delivery's facts as its script computed them: the approved requirements revision and
+whether it changed since the task was planned, stale stages, use-case results, every evidence item with
+its sha256 and state (current, changed, missing, outdated, superseded, illustrative) and device kind,
+and a recorded freeze with its snapshot check. Only current, non-illustrative evidence supports a
+criterion, and a simulated viewport never stands for a physical device.
 
 | Gate | Evidence |
 |---|---|
@@ -214,6 +219,10 @@ projects/[project key]/worktrees/[worktree key]/sessions/[session id]/
     artifacts/[ID]/   (screenshots, design exports, measurements, with manifest.md; listed in the package)
     outbound/   (evidence.py git: evidence/push.diff; pr/[branch].md)
     quarantine/[date]-[slug]/   (quarantine.py fetch: original/, sanitized/, provenance.json, scan.md)
+projects/[project key]/worktrees/[worktree key]/delivery/[delivery id]/   (agentcore_delivery.py)
+    delivery.json     profile, stages, versions and approvals, requirement bindings, evidence, matrix, freeze
+    stages/[stage]/v[N]/   copies of each recorded version   work/   drafts   readiness-[N].md
+    freeze-[N].files.json  the file hashes of a recorded demo freeze
 ```
 
 The project key comes from the canonical project path (the main checkout of the repository, shared by
