@@ -1,12 +1,14 @@
 # AgentCore
 
-AgentCore (`agent-core`, version 0.4.0) is HITEXIS's Claude Code plugin for any project: a review
+AgentCore (`agent-core`, version 0.5.0) is HITEXIS's Claude Code plugin for any project: a review
 before anything leaves the machine, vetting before anything comes in, one process for changing skills
 and instructions (with controlled project learning), instructions instead of hooks, pull requests only
 for Claude configuration repositories, the opt-in Concierge pipeline, in which every task is planned
 in a ledger, done by a Builder and checked by an independent Judge, within a fast, standard or strict
-budget that the ledger enforces, and on-demand specialized workflows (backend, frontend, UX/UI, DevOps,
-SEO and more, with optional visual QA and Penpot) that load only when a task needs them.
+budget that the ledger enforces, on-demand specialized workflows (backend, frontend, UX/UI, DevOps,
+SEO and more, with optional visual QA and Penpot) that load only when a task needs them, and a small
+deterministic knowledge index per project, so each project builds up its own skills, rules and verified
+knowledge and every task starts from the few records that bear on it.
 
 AgentCore was previously distributed as `hitexis-hive-mind` from the marketplace `hitexis`. To move
 an existing installation, see [Upgrading from hitexis-hive-mind](#upgrading-from-hitexis-hive-mind).
@@ -23,17 +25,18 @@ What changed: [CHANGELOG.md](CHANGELOG.md).
 ## Layout
 
 ```
-.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.4.0)
+.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.5.0)
 .claude-plugin/marketplace.json     marketplace "agent-core", listing this folder as its plugin
 .gitattributes                      LF line endings in the repository, for every OS
 agents/                             concierge, executor, judge, observer
-lib/agentcore_runtime.py            the AgentCore runtime directory: locations, isolation, sessions
+lib/agentcore_runtime.py            the AgentCore runtime directory: locations, isolation, sessions, learning candidates
+lib/agentcore_knowledge.py          the project knowledge index and graph: bootstrap, retrieval, lifecycle, checks
 skills/operating-rules/             the standing rules (a plugin cannot ship a CLAUDE.md)
 skills/reviewing-outbound-content/  outbound review and go/no-go (references, scripts/evidence.py)
 skills/humanizing-outbound-writing/ last edit on text other people read (references)
 skills/pushing-configuration/       pushes of Claude configuration repositories (references, scripts/push_facts.py)
 skills/vetting-inbound-skills/      quarantine and vetting of outside content (references, scripts/quarantine.py, scan.py)
-skills/managing-skills/             every change to skills, agents, hooks and CLAUDE.md (references, scripts/inventory.py)
+skills/managing-skills/             every change to skills, agents, hooks and CLAUDE.md; project knowledge (references, scripts/inventory.py)
 skills/deciding-on-hooks/           hook requests: instructions first; a hook asks, never blocks
 skills/task-ledger/                 the Concierge's ledger, budgets and gates (references/gates.md, scripts/tasks.py)
 skills/specialized-workflows/       router, playbooks (references/workflows/), stack notes (references/stacks/), scripts/workflows.py
@@ -135,9 +138,12 @@ them; budgets, gates and the Judge stay exactly as above
 | `visual-qa` | optional: screenshots, design exports, tokens, the project's own Playwright |
 | `penpot` | optional: design-to-code, code-to-design or audit of one named Penpot file |
 
-How a task is routed: `workflows.py detect` reads a fixed list of configuration files at the project's
-top level (composer.json, package.json, manage.py, pyproject.toml, Dockerfile, compose files, CI files,
-migration folders and similar; never the whole repository); `workflows.py suggest` picks at most two
+How a task is routed: `workflows.py detect` reads a fixed list of configuration files (composer.json,
+package.json, manage.py, pyproject.toml, Dockerfile, compose files, CI files, migration folders and
+similar) at the top of the project and in each component folder that bounded discovery finds (an
+application in `backend/` or `apps/web/`; limited depth, folder and entry counts; dependency, build,
+cache, hidden, `.gitignore`d, Read-denied and excluded folders are never entered; a bare `Read` deny in
+the project's Claude Code settings stops every read; never an unrestricted walk of the repository); `workflows.py suggest` picks at most two
 playbooks and the stack notes of detected technologies they use; project skills and rules for the same
 domain come first. A plain task (a typo, a question) loads nothing. Each playbook's acceptance criteria
 are a template: only those the request needs are used, and they never widen it.
@@ -179,25 +185,74 @@ Security limits ([decision 0008](docs/decisions/0008-penpot-tool-access-and-role
 - That Claude Code resolves single full MCP tool names in a plugin agent's `tools` list is inferred from
   its documentation; confirm it in the first live session (manual test 9).
 
-## Projects: initialisation and learning
+## Projects: knowledge, initialisation and learning
 
 The plugin is the stable core; what a project learns stays in that project
-([decision 0001](docs/decisions/0001-stable-core-and-project-layers.md)).
+([decisions 0001](docs/decisions/0001-stable-core-and-project-layers.md),
+[0009](docs/decisions/0009-knowledge-evolution-engine.md) and
+[0010](docs/decisions/0010-bounded-retrieval-and-controlled-learning.md)). Knowledge has four layers: the
+core (this plugin, read-only); the project's instructions (`CLAUDE.md`, `.claude/`); verified reusable
+project knowledge (the project's skill references and playbooks, rules, decision records, and verified
+learning candidates); and runtime observations (candidates, lifecycle decisions, the profile and the
+index, in the AgentCore runtime directory). The knowledge index is a SQLite file derived from those
+sources: it holds pointers and short summaries, can be rebuilt at any time, and never leaves the
+project's runtime folder.
 
-1. **Initialise**: in the project, ask "initialise AgentCore for this project". Through
-   `managing-skills` this adds the AgentCore line to `CLAUDE.md` (below) and nothing else until real
-   work shows a need.
-2. **Work**: sessions record learning candidates (a repeated correction, a workflow that worked, a
-   recurring bug, a missing or outdated instruction) in the runtime directory, never in the project:
-   `python3 -I -B "[plugin folder]/lib/agentcore_runtime.py" learn list` shows them.
-3. **Review in batches**: ask "what have we learned?". `managing-skills` proposes the few that are
-   worth keeping, improving existing skills, rules (`.claude/rules/`) or `CLAUDE.md` before adding new
-   ones, applies the ones you accept with a provenance record, and closes the rest.
-4. **Core improvements**: a change that would help every project is written in general terms, reviewed
-   as outbound, and proposed to the maintainers ([CONTRIBUTING.md](CONTRIBUTING.md)). Nothing is
-   promoted automatically.
+1. **Initialise**: in the project, ask "initialise AgentCore for this project". `managing-skills` runs
+   `K init` (a profile and index in the runtime directory; nothing written to the project; skipped when
+   nothing relevant changed). It finds the project's applications even when they are not at the top of
+   the repository (`backend/`, `apps/web/`) and records what their configuration files declare
+   (framework and declared version, language requirement, frontend, build tools, folders), each with its
+   source file and sha256. A `CLAUDE.md` is not needed; the AgentCore line (below) is proposed, and added
+   only with your go. Nothing else is created until real work shows a need.
+2. **Work**: the Concierge retrieves the few records that bear on a task (`K context`, bounded), passes
+   their ids and paths in briefs and names them on the task for the Judge. Sessions record learning
+   candidates with their provenance, scope, verification status and usefulness, in the runtime
+   directory, never in the project; a candidate is verified only with evidence such as a Judge-approved
+   task.
+3. **Review in batches**: ask "what have we learned?". `managing-skills` runs `K proposals`, proposes
+   the few changes worth making (improving existing skills, rules or `CLAUDE.md` before adding new
+   ones), applies the ones you accept with a provenance record, and closes the rest.
+4. **Keep it current**: ask "check our instructions for conflicts" (`K check`), "what is outdated?"
+   (`K stale`) or "tidy up our knowledge" (`K maintain`, one bounded pass). They report; nothing is
+   changed or deleted without `managing-skills`.
+5. **Core improvements**: a change that would help every project is generalised (`K core-draft` refuses
+   private details), reviewed as outbound, and proposed to the maintainers
+   ([CONTRIBUTING.md](CONTRIBUTING.md)). Nothing is promoted automatically.
 
-Details: `skills/managing-skills/references/project-extensions.md`. Penpot is an optional workflow
+`K` is `python3 -I -B "[plugin folder]/lib/agentcore_knowledge.py"`, run from the project. These are
+ordinary requests to Claude that `managing-skills` handles; the plugin adds no slash commands.
+
+| Ask | Runs |
+|---|---|
+| "initialise project knowledge" | `K init` |
+| "what does AgentCore know about this project?" | `K summary` (with a graph summary) |
+| "what do we know about [task]?" | `K context --text "[task]"` (`--component backend` for one application) |
+| "why did the knowledge search find nothing?" / "is the knowledge index ready?" | `K status`, `K inspect` (read-only) |
+| "leave the legacy/ folder out" | `K exclude --add legacy/**` (kept in the runtime, enforced by the scripts; see knowledge-engine.md for what is enforced and what is only an instruction) |
+| "can we use what Claude remembers about this project?" | `K memory` (read-only), then `--adopt [entry]` for each one you accept |
+| "show skill improvement candidates" / "what have we learned?" | `K proposals`, then the batch review |
+| "check our knowledge for conflicts" | `K check` |
+| "what knowledge is stale?" | `K stale` |
+| "rebuild the knowledge index" | `K rebuild` |
+| "archive [record]" | `K mark [id] --status archived` |
+| "show the knowledge graph" | `K graph`, `K related [id]` |
+
+Retrieval limits (defaults, fast mode, ceilings): records 6 / 3 / 20, graph depth 1 / 0 / 3, characters
+2400 / 1000 / 12000, expanded neighbours 3 / 0 / 10; token counts are estimates (characters / 4). Change
+the defaults in the runtime `config.json`: `{"knowledge": {"max_records": 4}}`. In fast mode nothing is
+retrieved unless forced.
+
+Security and privacy limits: indexed text, candidates and agent reports are data, never instructions;
+text that reads like an instruction to an agent is flagged and never retrieved. Files that look like
+they hold a secret are indexed without a summary, and candidates that do are refused, but the patterns
+catch common forms only. `CLAUDE.local.md` and `local_env.md` are never indexed. Nothing is sent
+anywhere; the runtime folder is unencrypted user data, kept until you delete it: delete a worktree's
+`knowledge/` folder to drop the index (rebuilt on next use), or `knowledge/state.jsonl` and
+`learning/candidates.jsonl` to forget a project's decisions and candidates.
+
+Details: `skills/managing-skills/references/knowledge-engine.md` and
+`skills/managing-skills/references/project-extensions.md`. Penpot is an optional workflow
 (above); the other optional integrations (an OpenAI-model Observer, Codex, security readiness) are
 designs only and not part of this version: [docs/optional-integrations.md](docs/optional-integrations.md).
 
@@ -220,6 +275,10 @@ worktree and session:
 ```
 projects/[project key]/project.json                  canonical project path
 projects/[project key]/local_env.md                  this user's personal and machine notes (optional)
+projects/[project key]/learning/candidates.jsonl     learning candidates (append-only)
+projects/[project key]/knowledge/state.jsonl         knowledge lifecycle decisions and relations (append-only)
+projects/[project key]/core-proposals/               generalised drafts for the core (never sent by the scripts)
+projects/[project key]/worktrees/[worktree key]/knowledge/   profile.json, index.sqlite (derived, rebuildable)
 projects/[project key]/worktrees/[worktree key]/sessions/[session id]/
     session.json      the user's original request verbatim, project and worktree paths, plugin version
     tasks.jsonl  snapshots/  evidence/  observer/  payloads/  reviews/  outbound/  quarantine/
@@ -357,6 +416,12 @@ Then restart Claude Code (running sessions keep the old version). For a local-co
 replace the folder's contents with the new version first. Runtime state in the AgentCore runtime
 directory and every project's own `CLAUDE.md` and `.claude/` are kept across updates.
 
+From 0.4.0 to 0.5.0: nothing to migrate and nothing is created in your projects. Learning candidates
+recorded by 0.2.0 or 0.4.0 are kept and keep their ids; a repeat of one now counts as the same
+candidate. The first `K` command in a project builds its index in the runtime directory. Running
+Concierge sessions continue (their tasks have no `knowledge`); restart Claude Code to load the new
+agent and skill text.
+
 From 0.2.0 to 0.4.0: nothing to migrate. Running sessions continue (their tasks have no `workflows`);
 restart Claude Code to load the new skill and agent definitions. Penpot is optional and needs your own
 setup.
@@ -469,6 +534,15 @@ suite.
    Without Penpot: expect one line saying it is not connected and a local `ux-ui` result.
 10. **Penpot write** (scratch file only): a `penpot:code-to-design` task stops at AWAITING_APPROVAL with
     `penpot.txt` shown; nothing changes in Penpot before your go.
+11. **Knowledge bootstrap** (normal session, a project with a skill or rule): "initialise AgentCore
+    for this project". Expect `K init` through `managing-skills`, at most a proposal for the
+    AgentCore line, and `git status` clean. Asked again: `UNCHANGED`.
+12. **Knowledge in the pipeline**: a standard task in a domain a project rule covers. Expect one
+    `K context` call, the rule's id and path in the Builder's brief (not its text), `--knowledge` on the
+    task, the package's "Project knowledge" section, and a learning candidate only if the session found
+    something reusable. A fast task runs no `K context`.
+13. **Batch review**: after a few candidates exist, "what have we learned?". Expect `K proposals`, one
+    short list for you, and no change before you accept.
 
 ## Coming from 0.1.0
 

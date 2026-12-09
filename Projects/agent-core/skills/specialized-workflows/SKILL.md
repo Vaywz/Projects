@@ -17,13 +17,20 @@ per specialization, no extra invocation and no separate budget.
 `"${CLAUDE_PLUGIN_ROOT}/skills/specialized-workflows/scripts/workflows.py"`). It writes nothing.
 
 1. A plain task (a typo, a one-line fix, a read-only question) needs no playbook. Stop here.
-2. `W detect` once per session: technologies from a fixed list of configuration files at the
-   project's top level (never a walk of the repository), the project's own skills and rules, and
-   MCP server names configured at project scope (names only).
+2. `W detect` once per session: technologies and component folders (an application in `backend/`,
+   `apps/web/`, ...) from known configuration files, found by bounded discovery (depth 4, 500 folders,
+   20000 entries, 20 components by default; dependency, build, cache, hidden, `.gitignore`d,
+   Read-denied and excluded folders never entered, nothing read at all under a bare `Read` deny; never
+   an unrestricted walk of the repository), the project's own skills and rules, and MCP server names
+   configured at project scope (names only). Exclusions kept with `K exclude` apply here too.
 3. `W suggest --text "[the task in a few plain words]"`: at most two playbooks (three only when the
    task truly spans them: `--max 3`) and the stack notes of detected technologies those playbooks use.
+   With the stack already known, `--techs a,b` skips detection; for fast work, `--no-detect`.
 4. Read only the files it prints. A project skill or `.claude/rules/` file for the same domain comes
    first; read it instead of, or before, the core playbook. Project knowledge stays in the project.
+   For a changing task, `python3 -I -B "${CLAUDE_PLUGIN_ROOT}/lib/agentcore_knowledge.py" context --text
+   "[the task]" --workflow [name]` lists the few project records that bear on it (data that may be
+   outdated: check the source); skip it for plain and fast work.
 5. `W list` shows every playbook in one line each, if routing missed one the task clearly needs.
 
 ## Use a playbook

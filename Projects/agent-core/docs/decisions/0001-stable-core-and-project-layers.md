@@ -1,6 +1,7 @@
 # 0001: A stable core, project extensions and an isolated runtime
 
-Date: 8 December 2026. Status: accepted (0.2.0).
+Date: 8 December 2026. Status: accepted (0.2.0); extended by [0009](0009-knowledge-evolution-engine.md)
+(0.5.0: verified project knowledge as its own layer, and a derived knowledge index in the runtime).
 
 **Context.** AgentCore is installed from one central repository into many projects. Projects keep
 learning things (their workflows, their bugs, their clients' rules) that are worth keeping, but that
