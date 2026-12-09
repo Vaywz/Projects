@@ -197,7 +197,9 @@ A record (`records` table): `id` (stable: `skill:[folder]`, `rule:[path]`, `refe
 `source_path`, `source_hash` (sha256), `tags`, `created`, `verified_at`, `verification` (unverified,
 verified, needs-verification, extracted), `lifecycle`, `chars`, `stale_reason`, `evidence`; candidates
 also keep their count, kind, scope, usefulness and provenance; components and dependencies their
-component, sources and hashes, declared and locked versions, and a facts hash. Project, technology,
+component, sources and hashes, declared and locked versions, and a facts hash. A `research` candidate
+(product delivery) carries its source and a review date, shown in its summary as "(review after
+[date])"; `agentcore_delivery.py research find` says which are due. Project, technology,
 workflow and file records are metadata (structure); the rest is project knowledge.
 
 A relationship (`edges` table): `src`, `rel` (depends_on, applies_to, implemented_in, verified_by,

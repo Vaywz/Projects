@@ -28,6 +28,8 @@ Layout:
   <root>/config.json                                      optional: the user's budget defaults per mode
   <root>/projects/<project-key>/worktrees/<worktree-key>/worktree.json
   <root>/projects/<project-key>/worktrees/<worktree-key>/sessions/<session-id>/session.json ...
+  <root>/projects/<project-key>/worktrees/<worktree-key>/delivery/<delivery-id>/  product deliveries
+                                                          (lib/agentcore_delivery.py)
 
 A project is a git repository, identified by its common git directory (shared by all its worktrees),
 or a folder without git. A worktree is the checkout the session runs in. Keys are a readable name plus
@@ -38,7 +40,7 @@ a sha256 prefix of the canonical path. Session ids are <date>-<time>-<8 random h
   python3 -I -B <plugin>/lib/agentcore_runtime.py new-session --kind outbound|inbound
                                                                 makes a session folder; prints its path
   python3 -I -B <plugin>/lib/agentcore_runtime.py learn add --kind KIND --text TEXT [--source S] [--scope S]
-                [--usefulness U] [--tags A,B] [--verified-by EVIDENCE]
+                [--usefulness U] [--tags A,B] [--verified-by EVIDENCE] [--review-after YYYY-MM-DD]
                                                                 records a learning candidate for this project
                                                                 (deduplicated; a repeat from the same source adds nothing)
   python3 -I -B <plugin>/lib/agentcore_runtime.py learn list [--all]
@@ -400,7 +402,11 @@ LEARN_KINDS = ("workflow", "bug", "correction", "missing-instruction", "outdated
                "decision", "config",
                # 0.6.0 Quality & Intent: a verified requirement misunderstanding, a verification approach or test
                # pattern that worked, a recurring Judge finding, an orchestration decision that proved wrong
-               "misunderstanding", "verification", "review-finding", "orchestration")
+               "misunderstanding", "verification", "review-finding", "orchestration",
+               # 0.7.0 Product Delivery: a sourced industry or UX/UI research finding (with a review date), a validated
+               # UX/UI pattern, component, journey or accessibility fix, an approved brand-system convention (project
+               # only: a client's brand never leaves its project)
+               "research", "design", "brand")
 LEARN_STATUS = ("verified", "adopted", "rejected", "deferred")
 LEARN_OPEN = ("open", "verified")  # still waiting for a managing-skills decision
 _SECRETISH = re.compile(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}"
@@ -438,7 +444,8 @@ def _append(path, record):
         os.close(fd)
 
 
-def learn_add(kind, text, source=None, cwd=None, scope=None, usefulness=None, tags=None, verified_by=None):
+def learn_add(kind, text, source=None, cwd=None, scope=None, usefulness=None, tags=None, verified_by=None,
+              review_after=None):
     """Record a candidate; returns (id, recorded). A repeat of a known candidate (same kind, same text with case,
     digits and punctuation ignored) counts as seen again, except from a source that already reported it."""
     if kind not in LEARN_KINDS:
@@ -453,6 +460,10 @@ def learn_add(kind, text, source=None, cwd=None, scope=None, usefulness=None, ta
     usefulness = _clean(usefulness, 300, "usefulness")
     verified_by = _clean(verified_by, 300, "verified-by")
     tags = sorted({t.strip().lower() for t in (tags or "").split(",") if t.strip()})[:8]
+    if review_after is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(review_after)):
+        raise ValueError("--review-after is a date, YYYY-MM-DD")
+    if kind == "research" and not source:
+        raise ValueError("a research finding names its --source (a URL or publication)")
     if any(_SECRETISH.search(v) for v in (text, source, scope, usefulness, verified_by, " ".join(tags))):
         raise ValueError("REFUSED: the candidate looks like it holds a secret; describe where it is, never its value")
     known = learn_list(include_closed=True, cwd=cwd)
@@ -464,7 +475,8 @@ def learn_add(kind, text, source=None, cwd=None, scope=None, usefulness=None, ta
         return cid, False
     _append(learning_file(cwd), {"id": cid, "event": "seen", "kind": kind, "text": text, "source": source,
                                  "scope": scope, "usefulness": usefulness, "tags": tags,
-                                 "at": now(), "plugin_version": plugin_version()})
+                                 "at": now(), "plugin_version": plugin_version(),
+                                 **({"review_after": str(review_after)} if review_after else {})})
     if verified_by:
         _append(learning_file(cwd), {"id": cid, "event": "verified", "note": verified_by, "at": now()})
     return cid, True
@@ -510,6 +522,8 @@ def learn_list(include_closed=False, cwd=None):
                 for tag in r.get("tags") or []:
                     if isinstance(tag, str) and tag not in it["tags"]:
                         it["tags"].append(tag)
+                if r.get("review_after"):
+                    it["review_after"] = r["review_after"]  # the latest sighting sets when to review it again
                 if it["status"] == "deferred":
                     it["status"] = "open"
             elif r.get("event") == "verified":
@@ -625,6 +639,7 @@ def main(argv=None):
     la.add_argument("--tags", help="comma-separated tags, e.g. backend,orders")
     la.add_argument("--verified-by", help="evidence that it was verified (a Judge-approved task, a passing check, "
                                           "the user's confirmation); without it the candidate stays unverified")
+    la.add_argument("--review-after", help="YYYY-MM-DD: when a research finding should be checked again")
     ll = lsp.add_parser("list")
     ll.add_argument("--all", action="store_true", help="also adopted, rejected and deferred candidates")
     lm = lsp.add_parser("mark")
@@ -647,7 +662,7 @@ def main(argv=None):
         if a.cmd == "learn":
             if a.learn_cmd == "add":
                 cid, recorded = learn_add(a.kind, a.text, a.source, scope=a.scope, usefulness=a.usefulness,
-                                          tags=a.tags, verified_by=a.verified_by)
+                                          tags=a.tags, verified_by=a.verified_by, review_after=a.review_after)
                 it = learn_list(include_closed=True)[cid]
                 if recorded:
                     print("learning candidate %s recorded (%s, %s, seen %d time(s)) in %s"

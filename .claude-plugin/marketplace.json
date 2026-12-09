@@ -6,8 +6,8 @@
     {
       "name": "agent-core",
       "source": "./Projects/agent-core",
-      "version": "0.6.0",
-      "description": "AgentCore: outbound review, inbound vetting, skill and hook governance, configuration pushes, the opt-in Concierge pipeline, on-demand specialized workflows and per-project knowledge evolution for any project."
+      "version": "0.7.0",
+      "description": "AgentCore: outbound review, inbound vetting, skill and hook governance, configuration pushes, the opt-in Concierge pipeline, on-demand specialized workflows, per-project knowledge evolution and gated product delivery for any project."
     }
   ]
 }

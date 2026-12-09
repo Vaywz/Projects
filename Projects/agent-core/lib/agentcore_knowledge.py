@@ -898,6 +898,8 @@ def build(pl, files, truncated, disc, acc):
         lifecycle = {"open": "candidate", "deferred": "candidate", "verified": "verified", "adopted": "archived",
                      "rejected": "rejected"}.get(c["status"], "candidate")
         text = c.get("text") or ""
+        if c.get("review_after"):  # a research finding: when to check it again (agentcore_delivery.py research find)
+            text += " (review after %s)" % c["review_after"]
         tags = sorted({c.get("kind") or "candidate"} | set(c.get("tags") or []) | (words(text) & TECH_WORDS))
         if INJECTION.search(text):
             tags.append("suspicious")

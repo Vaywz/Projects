@@ -80,8 +80,8 @@ regression test may pass), then implement and run them again; `strict` also runs
 - **Runtime state goes in the session folder** (payloads, reviews, evidence, PR texts, quarantined
   copies; pass `--session "[session folder]"` to `evidence.py git` and `quarantine.py fetch`), never in
   the project, under `.claude/`, in `${CLAUDE_PLUGIN_ROOT}`, or hidden through `.gitignore`.
-- **The ledger is the Concierge's.** You run only `T brief ID`, `T show ID`, `T intent show --task ID`
-  and `T verify-go ID`.
+- **The ledger is the Concierge's.** You run only `T brief ID`, `T show ID`, `T intent show --task ID`,
+  `T verify-go ID` and the `agentcore_delivery.py brief` line `T brief` prints for a delivery task.
 - **No agents and no nested sessions.** No subagents, and never `claude` or another AI agent CLI from
   the shell. A step that needs one (such as `managing-skills` step 6) goes under UNRESOLVED as a manual
   test, with the exact commands.

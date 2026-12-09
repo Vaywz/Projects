@@ -43,6 +43,9 @@ with the ledger's check of it.
   show what it names (screen, frame, viewport). Visual criteria need a measurable difference from a
   reference, token, tolerance or rule; a preference is at most optional. A Penpot criterion without
   exports made after the change is BLOCKED; you never ask for Penpot or browser tools.
+- "Product delivery" section: delivery facts the script computed. Illustrative, changed, missing or
+  outdated evidence proves nothing; a simulated viewport is not a physical device; requirements
+  CHANGED since the task was planned is a finding where a criterion depends on them.
 
 ## Checks
 

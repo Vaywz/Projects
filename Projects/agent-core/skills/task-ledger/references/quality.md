@@ -242,4 +242,7 @@ a decision (`decision`), a missing or outdated instruction (`missing-instruction
 a repeated configuration problem (`config`), a Builder's `REUSABLE:` line (`solution`), a
 misunderstood requirement (`misunderstanding`), a verification approach that worked (`verification`),
 a recurring Judge finding (`review-finding`), an orchestration decision that proved wrong
-(`orchestration`).
+(`orchestration`); in a product delivery, a sourced research finding (`research`, recorded with
+`agentcore_delivery.py research add`), a validated UX/UI pattern, component, journey or accessibility
+fix (`design`), an approved brand-system convention (`brand`, project only), and a repeated QA failure
+or a useful compatibility check (`bug`, `verification`).

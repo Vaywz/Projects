@@ -44,6 +44,11 @@ existing Playwright command when allowed; Penpot `export_shape` through penpot.m
    - PREFERENCE: a subjective judgement. Listed separately; never a defect, never a failed criterion.
 5. One review per evidence state. A second review needs new evidence (a change, a new export).
 
+In a product delivery, the viewports come from the delivery's compatibility matrix (`D matrix`), the
+smallest one the approved requirements need; record `real-device`, `real-browser` or `simulated` for
+each capture: a simulated viewport is never reported as a physical device. Register each capture with
+`D evidence add` (`../delivery/qa-evidence.md`).
+
 ## Acceptance criteria (template)
 - At [viewports], [screens] show no horizontal overflow or clipped text in [components].
 - Spacing, typography and colours of [components] match [tokens]: `tokens-diff` reports no
