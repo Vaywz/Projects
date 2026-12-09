@@ -28,7 +28,7 @@ Session
 Tasks  (all take --ledger PATH)
   add-task ID --title T --instructions I --accept A [--accept A ...] [--file P ...] [--depends-on ID ...]
            [--check CMD ...] [--constraints C] [--gate outbound|inbound|setup] [--risky] [--agent NAME]
-           [--workflow NAME ...] [--knowledge PATH ...] [--delivery DID:STAGE]
+           [--workflow NAME ...] [--knowledge PATH ...] [--delivery DID:STAGE] [--infra RECORD]
                                  append one task from flags (agents add tasks this way: Claude Code's
                                  shell check refuses commands with braces and quotes, i.e. inline JSON)
   add -|JSON                     append task(s) as JSON, all or nothing (for scripts)
@@ -39,7 +39,7 @@ Tasks  (all take --ledger PATH)
                                  the user's own words
 
 Invocations (every agent the Concierge starts)
-  invoke ID --role planner|executor|observer|judge
+  invoke ID --role planner|executor|observer|judge|devops
                                  checks the budgets, the task's state and the no-restart rules; prints the
                                  invocation id; refuses (exit 2) when the agent must not be started
   finish INV --status completed|max_turns|failed [--agent-id X] [--tokens N] [--tool-uses N] [--duration-ms N]
@@ -96,6 +96,13 @@ Knowledge (sources of project knowledge the brief names, recorded with --knowled
   at most 6 paths relative to the project, inside it, existing when the task is added. The review package lists
   each with its current sha256 (or "missing") so the Judge checks the source itself instead of trusting a summary.
 
+Infrastructure (0.8.0; lib/agentcore_infra.py, specialized-workflows references/infrastructure/governance.md)
+  add-task --infra RECORD binds a task to one record of the project's infrastructure registry (its environment and
+  record hash): refused in fast mode; staging, production and unknown environments need strict mode. The read-only
+  DevOps agent is started with `invoke ID --role devops` (an infrastructure or devops task, while dispatched, once
+  per attempt, counted with planning). The review package and `audit` report the record's changes, the journal's
+  integrity and every operation of the task: proposed, approved, simulated, handed over, executed, failed, claimed.
+
 Quality and intent (0.6.0; references/quality.md)
   intent add --source user|concierge|builder --kind K (--stdin | --text T) [--task ID ...] [--message-id X]
              [--source-at T]
@@ -148,7 +155,7 @@ OPTIONAL = {"agent": str, "depends_on": list, "files": list, "checks": list, "co
             "invocations": list, "judge": list, "evidence_records": list, "failures": list, "retries": list,
             "stop_reason": str, "revision": int, "revisions": list, "bindings": list, "superseded": list,
             "arbitrations": list, "builder_reports": list, "loop_stops": list, "follow_up": list,
-            "delivery": dict}
+            "delivery": dict, "infra": dict}
 MANAGED = ("attempts", "result", "updated", "payload", "review", "shown", "approval", "history", "observer",
            "criteria_sha256", "invocations", "judge", "evidence_records", "failures", "retries", "stop_reason",
            "revision", "revisions", "bindings", "superseded", "arbitrations", "builder_reports", "loop_stops",
@@ -198,7 +205,7 @@ BIG = 50 * 1024 * 1024
 # ---------- execution modes and budgets ----------
 
 MODES = ("fast", "standard", "strict")
-ROLES = ("planner", "executor", "observer", "judge")
+ROLES = ("planner", "executor", "observer", "judge", "devops")
 LIMIT_KEYS = ("max_tasks", "max_attempts", "max_invocations", "max_planning", "max_verification", "max_observer",
               "max_concurrent", "target_seconds", "max_verify_cycles")
 DEFAULT_LIMITS = {
@@ -214,7 +221,8 @@ DEFAULT_LIMITS = {
 LIMIT_RANGE = {"max_attempts": (1, MAX_ATTEMPTS), "max_concurrent": (1, 4), "max_tasks": (1, 50),
                "max_invocations": (1, 200), "max_planning": (0, 100), "max_verification": (1, 100),
                "max_observer": (0, 100), "target_seconds": (30, 86400), "max_verify_cycles": (0, 3)}
-ROLE_LIMIT = {"planner": "max_planning", "judge": "max_verification", "observer": "max_observer"}
+ROLE_LIMIT = {"planner": "max_planning", "judge": "max_verification", "observer": "max_observer",
+              "devops": "max_planning"}  # the read-only DevOps agent plans: it shares the planning budget
 INV_END = ("completed", "max_turns", "failed")
 EXIT_REFUSED, EXIT_STALE = 2, 3
 
@@ -907,7 +915,8 @@ def cmd_budget(path):
             "attempts_per_task": lim.get("max_attempts"),
             "invocations": {"used": u["invocations"], "max": lim.get("max_invocations"),
                             "left": left("max_invocations", u["invocations"])},
-            "planning": {"used": u["by_role"]["planner"], "max": lim.get("max_planning")},
+            "planning": {"used": u["by_role"]["planner"] + u["by_role"]["devops"], "max": lim.get("max_planning"),
+                         "devops": u["by_role"]["devops"]},
             "verification": {"used": u["by_role"]["judge"], "max": lim.get("max_verification")},
             "observer": {"used": u["by_role"]["observer"], "max": lim.get("max_observer")},
             "concurrent_active": {"now": len(u["active"]), "max": lim.get("max_concurrent"), "ids": u["active"]},
@@ -990,6 +999,9 @@ def cmd_add(path, payload, new=None):
         if refusal:
             return fail(refusal, code)
         refusal = delivery_refusal(b, new)
+        if refusal:
+            return fail(refusal, EXIT_REFUSED if refusal.startswith("REFUSED: fast") else 1)
+        refusal = infra_refusal(b, new)
         if refusal:
             return fail(refusal, EXIT_REFUSED if refusal.startswith("REFUSED: fast") else 1)
         last = max((n for n, _ in tasks), default=0)
@@ -1096,6 +1108,41 @@ def delivery_facts(t):
         return ["- the delivery record could not be read: %s" % e], []
 
 
+def infra_module():
+    import agentcore_infra  # the plugin's own module (lib/), loaded only for infrastructure tasks
+    return agentcore_infra
+
+
+def infra_refusal(b, new):
+    """A task bound to an infrastructure record (--infra RECORD): never in fast mode; guarded environments (staging,
+    production, unknown) need strict mode. Binds the record's environment and hash."""
+    for t in new:
+        ref = t.get("infra")
+        if ref is None:
+            continue
+        if not isinstance(ref, str):
+            return "REFUSED: --infra names one record of the infrastructure registry"
+        im = infra_module()
+        try:
+            binding = im.ledger_binding(ref, b.get("mode"))
+        except (im.Refused, PlaceError, OSError, ValueError) as e:
+            return str(e)
+        binding["bound"] = now()
+        t["infra"] = binding
+    return None
+
+
+def infra_facts(path, t):
+    """(package lines, audit findings) for a task bound to an infrastructure record; nothing for any other task."""
+    if not isinstance(t.get("infra"), dict):
+        return [], []
+    im = infra_module()
+    try:
+        return im.ledger_facts(t["infra"], session_meta(path).get("session"), t["id"])
+    except (im.Refused, PlaceError, OSError, ValueError) as e:
+        return ["- the infrastructure registry could not be read: %s" % e], []
+
+
 def duplicate_of(existing, t):
     """An existing, not cancelled task with the same title and the same criteria or instructions, or None."""
     if not isinstance(t.get("title"), str):
@@ -1138,7 +1185,7 @@ def cmd_add_task(path, a):
                        ("constraints", a.constraints), ("gate", a.gate), ("agent", a.agent),
                        ("workflows", a.workflow), ("knowledge", a.knowledge), ("verify", a.verify),
                        ("verify_reason", a.verify_reason), ("intent", a.intent), ("revises", a.revises),
-                       ("delivery", a.delivery)):
+                       ("delivery", a.delivery), ("infra", a.infra)):
         if value:
             t[key] = value
     if a.risky:
@@ -1433,10 +1480,12 @@ def cmd_invoke(path, tid, role, review=None):
         if u["invocations"] >= lim["max_invocations"]:
             return fail("BUDGET: all %d agent invocations of this session are used (planning, Executor, Observer and "
                         "Judge alike); stop and report the best partial result" % lim["max_invocations"], EXIT_REFUSED)
+        if role == "devops" and b["mode"] == "fast":
+            return fail("REFUSED: fast mode never starts the DevOps agent", EXIT_REFUSED)
         key = ROLE_LIMIT.get(role)
-        if key and u["by_role"][role] >= lim[key]:
+        if key and sum(u["by_role"][r] for r, k in ROLE_LIMIT.items() if k == key) >= lim[key]:
             return fail("BUDGET: %s allows %d %s invocation(s) in this session; all are used"
-                        % (b["mode"], lim[key], role), EXIT_REFUSED)
+                        % (b["mode"], lim[key], key.replace("max_", "")), EXIT_REFUSED)
         attempt, status = t.get("attempts", 0), t["status"]
         mine = [i for i in t.get("invocations") or [] if i.get("attempt") == attempt]
         if any(i.get("status") == "active" and i.get("role") == role for i in mine):
@@ -1458,6 +1507,15 @@ def cmd_invoke(path, tid, role, review=None):
                             "finished, failed or hit its turn limit is never restarted or resumed: record the result, "
                             "then fail or stop the attempt" % (attempt, prior[-1]["id"], prior[-1].get("status")),
                             EXIT_REFUSED)
+        elif role == "devops":
+            if not (isinstance(t.get("infra"), dict) or {"devops", "crypto-readiness"} & set(t.get("workflows") or [])):
+                return fail("REFUSED: the DevOps agent works only on an infrastructure task (--infra RECORD) or a "
+                            "devops or crypto-readiness task", EXIT_REFUSED)
+            if status != "dispatched":
+                return fail("REFUSED: the DevOps agent runs while the task is dispatched", EXIT_REFUSED)
+            if any(i.get("role") == "devops" for i in mine):
+                return fail("REFUSED: attempt %d already had its DevOps agent; a new analysis is a new attempt"
+                            % attempt, EXIT_REFUSED)
         elif role == "observer":
             if review == "orchestration":
                 kind = "orchestration"  # the Concierge's own decisions, on demand; any non-terminal state
@@ -2326,6 +2384,11 @@ def cmd_evidence(path, tid):
             for r in reports:
                 lines.append("- the Builder's report: %s (sha256 %s, %s)" % (resolve(r["path"]).as_posix(),
                                                                            r["sha256"], file_state(r)))
+        ilines, _ = infra_facts(path, t)
+        if ilines:
+            lines += ["", "## Infrastructure (facts from the registry and the journal. SIMULATED means nothing ran; a "
+                      "CLAIM is not execution evidence; a synthetic fixture proves nothing about a real system; an "
+                      "approval counts only while the Sentinel shows it valid; they add no criteria)", ""] + ilines
         dlines, _ = delivery_facts(t)
         if dlines:
             lines += ["", "## Product delivery (facts from the delivery record; hashes and states computed by the "
@@ -2536,6 +2599,11 @@ def cmd_brief(path, tid):
                   "design inputs and use cases this task needs (references, not whole documents)"
                   % (dl["delivery"], dl["stage"], dl.get("requirements"), dl["delivery"], dl["stage"])]
         lines += [l for l in delivery_facts(t)[0] if "CHANGED" in l]
+    il = t.get("infra")
+    if isinstance(il, dict):
+        lines += ["", "Infrastructure task: target %s (%s). Typed operations, the registry and the journal belong to "
+                  "the Concierge (`agentcore_infra.py`); nothing here runs on a server, and no approval exists until "
+                  "the user approves the exact review." % (il["target"], il["environment"])]
     lines += ["", "## Acceptance criteria (revision %d)" % revision_of(t), ""]
     lines += ["- C%d: %s" % (n, a) for n, a in enumerate(t["acceptance"], 1)]
     lines += [""] + intent_lines(path, session_meta(path), t)
@@ -2954,6 +3022,7 @@ def cmd_audit(path):
             findings.append("%s: Observer orchestration correction open: %s" % (t["id"], last.get("line")))
         if t["status"] not in TERMINAL:
             findings += ["%s: %s" % (t["id"], f) for f in delivery_facts(t)[1]]
+            findings += ["%s: %s" % (t["id"], f) for f in infra_facts(path, t)[1]]
         if t["status"] == "done" and t.get("verify") in TEST_PROFILES \
                 and not str(verification_state(t)).endswith("complete"):
             findings.append("%s is done; %s: never report it as test-first work" % (t["id"], verification_state(t)))
@@ -3015,6 +3084,8 @@ def main():
     at.add_argument("--revises", help="a done task this follow-up changes (with --intent naming the user's words)")
     at.add_argument("--delivery", help="DID:STAGE: the product delivery and stage this task works on (not in fast "
                                        "mode); binds it to the delivery's approved requirements revision")
+    at.add_argument("--infra", help="RECORD: the infrastructure registry record this task works on (not in fast "
+                                    "mode; strict for staging, production and unknown environments)")
     for name in ("validate", "ready", "summary", "budget", "audit"):
         sub.add_parser(name)
     for name in ("show", "show-review", "verify-go", "checks", "evidence", "record-judge", "brief", "record-builder",

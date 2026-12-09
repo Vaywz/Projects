@@ -70,9 +70,12 @@ per specialization, no extra invocation and no separate budget.
 | `visual-qa` | optional visual verification against screenshots, design exports or tokens |
 | `penpot` | optional: design-to-code, code-to-design or audit of one named Penpot file |
 | `product-delivery` | a product built or substantially changed for a client: profiles, stages, approvals, evidence |
+| `crypto-readiness` | optional: inventory of cryptographic dependencies and a migration plan; never changes anything |
 
 Files: `references/workflows/[name].md`; stack notes: `references/stacks/[name].md`; product-delivery
-stage references: `references/delivery/[stage].md`, read one at a time, only for the stage at hand.
+stage references: `references/delivery/[stage].md`, read one at a time, only for the stage at hand;
+governed infrastructure (a registered or remote environment, from `devops`): `references/infrastructure/
+governance.md` and one playbook beside it.
 
 ## Product delivery is opt-in by size
 

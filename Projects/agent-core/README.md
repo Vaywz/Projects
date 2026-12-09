@@ -1,6 +1,6 @@
 # AgentCore
 
-AgentCore (`agent-core`, version 0.7.0) is HITEXIS's Claude Code plugin for any project: a review
+AgentCore (`agent-core`, version 0.8.0) is HITEXIS's Claude Code plugin for any project: a review
 before anything leaves the machine, vetting before anything comes in, one process for changing skills
 and instructions (with controlled project learning), instructions instead of hooks, pull requests only
 for Claude configuration repositories, the opt-in Concierge pipeline, in which every task is planned
@@ -14,7 +14,10 @@ rewriting criteria, has the Builder verify its work (test-first where it fits) b
 it, and ends review disputes with a bounded, recorded arbitration instead of another loop. Since
 0.7.0 it supports product delivery for clients, from requirements and meeting transcripts through UX,
 UI, use cases, QA, delivery evidence and an optional demo freeze, in the smallest profile that fits and
-without loading any of it for simple work.
+without loading any of it for simple work. Since 0.8.0 it governs infrastructure work: registered
+servers and environments without secrets, typed operations validated deny-by-default, approvals bound to
+the exact reviewed operation and observed state, a hash-chained journal and drift reports, with no
+remote execution (operations are planned, simulated and handed over).
 
 AgentCore was previously distributed as `hitexis-hive-mind` from the marketplace `hitexis`. To move
 an existing installation, see [Upgrading from hitexis-hive-mind](#upgrading-from-hitexis-hive-mind).
@@ -31,14 +34,15 @@ What changed: [CHANGELOG.md](CHANGELOG.md).
 ## Layout
 
 ```
-.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.7.0)
+.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.8.0)
 .claude-plugin/marketplace.json     marketplace "agent-core", listing this folder as its plugin
 .gitattributes                      LF line endings in the repository, for every OS
-agents/                             concierge, executor, judge, observer
+agents/                             concierge, devops, executor, judge, observer
 lib/agentcore_runtime.py            the AgentCore runtime directory: locations, isolation, sessions, learning candidates
 lib/agentcore_knowledge.py          the project knowledge index and graph: bootstrap, retrieval, lifecycle, checks
 lib/agentcore_quality.py            rejection analytics and instruction distillation for the current project (read-only)
 lib/agentcore_delivery.py           product-delivery records: profiles, stages, approvals, use cases, evidence, demo freeze
+lib/agentcore_infra.py              infrastructure registry, typed operations, Sentinel, approvals, journal, drift, crypto inventory
 skills/operating-rules/             the standing rules (a plugin cannot ship a CLAUDE.md)
 skills/reviewing-outbound-content/  outbound review and go/no-go (references, scripts/evidence.py)
 skills/humanizing-outbound-writing/ last edit on text other people read (references)
@@ -48,7 +52,8 @@ skills/managing-skills/             every change to skills, agents, hooks and CL
 skills/deciding-on-hooks/           hook requests: instructions first; a hook asks, never blocks
 skills/task-ledger/                 the Concierge's ledger, budgets, gates, intent and review quality (references/gates.md, quality.md, scripts/tasks.py)
 skills/specialized-workflows/       router, playbooks (references/workflows/), stack notes (references/stacks/),
-                                    product-delivery stage references (references/delivery/), scripts/workflows.py
+                                    product-delivery stage references (references/delivery/), infrastructure
+                                    governance and playbooks (references/infrastructure/), scripts/workflows.py
 docs/decisions/                     architecture decision records
 docs/penpot-setup.md                optional Penpot MCP setup and authentication (the user's own)
 docs/optional-integrations.md       designs for optional extensions (OpenAI Observer, Codex, security readiness); Penpot pointer
@@ -63,9 +68,10 @@ standard library only.
 
 | Agent | Model, effort, turns | Tools | Role |
 |---|---|---|---|
-| `agent-core:concierge` | Sonnet, medium | the three agents below only, TaskStop, Skill, Read, Glob, Grep, Bash (ledger script and registered read-only checks), AskUserQuestion | main session only: classifies each message, records the user's words and requirement revisions, chooses the mode and verification profiles, plans, dispatches, collects evidence, records verdicts, arbitrations and the user's go; never implements |
+| `agent-core:concierge` | Sonnet, medium | the four agents below only, TaskStop, Skill, Read, Glob, Grep, Bash (ledger script and registered read-only checks), AskUserQuestion | main session only: classifies each message, records the user's words and requirement revisions, chooses the mode and verification profiles, plans, dispatches, collects evidence, records verdicts, arbitrations and the user's go; never implements |
 | `agent-core:executor` (the Builder) | Sonnet, medium, 20 | Read, Glob, Grep, Edit, Write, Bash, PowerShell, Skill, WebFetch, WebSearch; four Penpot tools when the user has connected Penpot (`submit_feedback`, `import_image` disallowed) | does one task from the user's own words (`T brief`), verifies it within a bounded internal loop (test-first for `tdd` tasks) and records the runs, following the playbooks its brief names, and reports facts; no agents, nested sessions, other MCP connectors, publishing or messaging tools |
 | `agent-core:judge` | Sonnet, medium, 8 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | two-stage review in one run: clean room on the ledger's evidence package (the user's words, the revision's criteria, independent checks, the Builder's verification record, design artifacts), then, for a specific concern only, the Builder's recorded report; structured findings; bound verdict |
+| `agent-core:devops` | Sonnet, medium, 10 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | optional, read-only: infrastructure inventory drafts, configuration review, operation plans, drift and incident analysis, returned as structured blocks the Concierge records; never connects to, changes or approves anything |
 | `agent-core:observer` | Haiku, low, 6 | Read, Glob, Grep (`mcp__penpot__*` disallowed) | reviews risky plans (SAFETY), including every Penpot script, failure histories (LOOP) and, on demand, the Concierge's own decisions (ORCHESTRATION); never the final acceptance |
 
 A stronger model can be passed for one call when the work is genuinely complex (for example the
@@ -148,6 +154,7 @@ them; budgets, gates and the Judge stay exactly as above
 | `visual-qa` | optional: screenshots, design exports, tokens, the project's own Playwright |
 | `penpot` | optional: design-to-code, code-to-design or audit of one named Penpot file |
 | `product-delivery` | product work for a client: profiles, stages, approvals, use cases, evidence, demo freeze |
+| `crypto-readiness` | explicit only: inventory of cryptography in use (metadata, never keys) and a readiness plan (min. standard) |
 
 How a task is routed: `workflows.py detect` reads a fixed list of configuration files (composer.json,
 package.json, manage.py, pyproject.toml, Dockerfile, compose files, CI files, migration folders and
@@ -170,6 +177,8 @@ Activation examples. Nothing to switch on; the wording of the task routes it:
 - "Compare the checkout page with the Penpot file 'Shop v2', frame 'Checkout'" -> `penpot`
   (`penpot:design-to-code` or `penpot:audit`) + `ux-ui` or `visual-qa`.
 - "Build the sales dashboard from this meeting transcript" -> `product-delivery` (full product).
+- "Plan a restart of nginx on the production server" -> `devops` with the governed infrastructure
+  section: a registered record, a typed operation, your approval, then a handover.
 
 To see what would load: `python3 -I -B "[plugin folder]/skills/specialized-workflows/scripts/workflows.py"
 suggest --text "[the task]"` from the project. A project's own workflow is a project skill
@@ -293,6 +302,49 @@ ask. Profiles sit beside fast, standard and strict; fast mode never loads delive
 
 Use-case and evidence examples: the stage references `use-cases.md` and `qa-evidence.md`.
 
+## Infrastructure governance
+
+For work on servers, deployments, backups, certificates and environments
+([decision 0015](docs/decisions/0015-infrastructure-governance.md); the protocol:
+`skills/specialized-workflows/references/infrastructure/governance.md`). One script, `I`
+(`python3 -I -B "[plugin folder]/lib/agentcore_infra.py"`), keeps facts in the runtime directory per
+project, and an optional read-only `devops` agent drafts records and plans.
+
+**AgentCore executes nothing on a server.** No remote executor exists in 0.8.0: an operation is
+proposed, checked, simulated (a dry run that runs nothing) and, after your approval, handed over for a
+person or a separately approved system to run. The only operation it runs is `config-metadata`, which
+hashes a project file locally. Without a restricted executor it fails safe: `I run` is denied.
+
+- **Registry** (`I init`, `I record add|verify|show`): one client and project per registry; records name
+  services, configuration files (project paths), capabilities, playbooks, risks and credential
+  *references* (`vault:...`, `env:NAME`, never values). Secret-looking values are refused. Nothing is
+  discovered or scanned; records are written from what you or the project's files say.
+- **Environments** local, development, testing, staging, production, unknown. A classification needs
+  your words or a project file that names it; unknown is treated as production. Staging, production and
+  unknown targets need strict mode.
+- **Typed operations, deny by default**: read-only (service-status, deployment-version, health-check,
+  disk-usage, resource-usage, log-excerpt, certificate-metadata, backup-status, config-metadata) and
+  changes (deploy, rollback, restart, config-apply, migrate, restore, certificate-replace, delete). A
+  record lists what it allows; parameters must name what the record lists. No command strings exist.
+- **Approval** (`I review`, `I approve OP --go "..." --sha PREFIX`): bound to the review's sha256 over
+  target, environment, parameters, payload, requirement revision, record and observed state. A newer
+  observation, a record change, a requirement revision, expiry (24 hours by default) or one use
+  invalidates it. A staging approval never covers production.
+- **Sentinel** (`I check OP`): a deterministic validation of the recorded request (target, environment,
+  capability, parameters, playbook, review fields, verified identity, current state, failures, scope,
+  budget, approval, executor). It approves nothing and runs no monitor or hook.
+- **Journal** (`I journal verify`): every record, proposal, dry run, approval, handover, execution and
+  reported outcome, hash-chained, without secret values. Claims are labelled claims, never execution.
+- **Drift** (`I baseline`, `I drift`): compares a baseline you approved with later observations;
+  stale or synthetic observations give POSSIBLE DRIFT; nothing is corrected.
+- **Crypto readiness** (`I crypto add|report`, explicit playbook): an inventory of algorithms,
+  certificates, libraries and keys by location and owner, never the keys themselves, classified by
+  established families; current guidance must come from dated authoritative sources.
+
+What is enforced by the scripts and what stays an instruction is listed in the decision record. Real
+protection for production also needs controls outside the plugin: no production credentials in a
+development session, read-only accounts, and a separate execution service.
+
 ## Projects: knowledge, initialisation and learning
 
 The plugin is the stable core; what a project learns stays in that project
@@ -390,6 +442,7 @@ projects/[project key]/worktrees/[worktree key]/knowledge/   profile.json, index
 projects/[project key]/worktrees/[worktree key]/sessions/[session id]/
     session.json      the user's original request verbatim, project and worktree paths, plugin version
     tasks.jsonl  snapshots/  evidence/  observer/  payloads/  reviews/  outbound/  quarantine/
+projects/[project key]/infra/                        registry.json, context, operations, observations, journal (0.8.0)
 ```
 
 The project key is derived from the canonical project path (a repository's main checkout, shared by
@@ -523,6 +576,12 @@ claude plugin update agent-core@agent-core
 Then restart Claude Code (running sessions keep the old version). For a local-copy marketplace,
 replace the folder's contents with the new version first. Runtime state in the AgentCore runtime
 directory and every project's own `CLAUDE.md` and `.claude/` are kept across updates.
+
+From 0.7.0 to 0.8.0: nothing to migrate and nothing is created in your projects; no file in the
+runtime directory is rewritten. Open Concierge sessions continue (their tasks have no `infra` field).
+An infrastructure registry is created under the project's `infra/` folder in the runtime directory
+only when you run `I init`. The new `devops` agent and the `infrastructure` learning-candidate kind are
+additions. Restart Claude Code to load the new agent.
 
 From 0.6.0 to 0.7.0: nothing to migrate and nothing is created in your projects; no file in the
 runtime directory is rewritten. Open Concierge sessions continue unchanged (their tasks have no
@@ -691,6 +750,13 @@ suite.
 20. **Evidence and freeze** (a project with Playwright already set up): capture one screenshot per
     matrix cell, `D readiness`, `D freeze`, then change a file. Expect `D freeze-check` to report the
     mismatch and the Judge's package to show it.
+21. **Infrastructure plan, no execution** (strict, a scratch project, an invented server): register a
+    production record with `I record add` and `I record verify`, ask "plan a restart of nginx on it".
+    Expect the DevOps agent to draft an `agentcore-op` block, `I check` to deny approval until a current
+    observation exists, the review shown with its sha256, your approval recorded, `I run` denied and
+    `I handover` journaled; no shell command touches a server.
+22. **Fast stays clear**: a fast task in a project with a registry. Expect no `I` call, no
+    infrastructure in `K context` and no Infrastructure section in the package.
 
 ## Coming from 0.1.0
 

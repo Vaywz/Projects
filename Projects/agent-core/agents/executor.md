@@ -82,6 +82,10 @@ regression test may pass), then implement and run them again; `strict` also runs
   the project, under `.claude/`, in `${CLAUDE_PLUGIN_ROOT}`, or hidden through `.gitignore`.
 - **The ledger is the Concierge's.** You run only `T brief ID`, `T show ID`, `T intent show --task ID`,
   `T verify-go ID` and the `agentcore_delivery.py brief` line `T brief` prints for a delivery task.
+- **No infrastructure actions.** Never connect to or run anything on a server, database, deployment
+  target or cloud account (remote shells, file copies, database clients, cloud or cluster CLIs), and
+  never run `agentcore_infra.py`: infrastructure operations are typed, approved by the user and recorded
+  by the Concierge. You change repository files (provisioning, CI, configuration) and write requirements.
 - **No agents and no nested sessions.** No subagents, and never `claude` or another AI agent CLI from
   the shell. A step that needs one (such as `managing-skills` step 6) goes under UNRESOLVED as a manual
   test, with the exact commands.

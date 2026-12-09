@@ -31,6 +31,7 @@ ledger command the Concierge writes into every brief:
 | brings anything from outside into the setup: skill, plugin, marketplace, MCP server, agent, command, hook, instruction file, or outside text or code used to build one | `gate: inbound` | `vetting-inbound-skills` |
 | changes how Claude works in the project: anything under its `.claude/`, its `CLAUDE.md`, `.gitignore` | `gate: setup` | `managing-skills`; a hook also `deciding-on-hooks` |
 | changes a document stored outside this machine (a Penpot design file), or acts on a remote system (a deploy, a CI run, a server command) | `gate: outbound` and `risky: true` | the change plan is the payload; the user's go on it (Outbound and inbound) |
+| works on a registered infrastructure target (a server, service, deployment, backup or certificate in the project's registry) | `--infra RECORD` and `risky: true` | typed operations through `agentcore_infra.py`; the user's approval of each operation's exact review (`I approve`); AgentCore runs nothing remotely: simulate, or hand over after approval (specialized-workflows, `references/infrastructure/governance.md`) |
 | deletes or overwrites files or settings, migrates data, installs dependencies, runs a script that changes state, or uses a general-purpose external execution tool (Penpot `execute_code`) | `risky: true` | the Observer reviews the plan first |
 
 A task's playbooks (`--workflow`, `specialized-workflows`) never lower its gate or risk; the ledger
@@ -185,7 +186,10 @@ section holds the delivery's facts as its script computed them: the approved req
 whether it changed since the task was planned, stale stages, use-case results, every evidence item with
 its sha256 and state (current, changed, missing, outdated, superseded, illustrative) and device kind,
 and a recorded freeze with its snapshot check. Only current, non-illustrative evidence supports a
-criterion, and a simulated viewport never stands for a physical device.
+criterion, and a simulated viewport never stands for a physical device. For an infrastructure task
+(`--infra`), the "Infrastructure" section lists the record (changed since planned or not), the journal's
+integrity and each of the task's operations with its Sentinel verdicts and journal entries, labelled
+SIMULATED (nothing ran), HANDED OVER, EXECUTED (by AgentCore), FAILED or CLAIM (unverified).
 
 | Gate | Evidence |
 |---|---|
@@ -223,6 +227,10 @@ projects/[project key]/worktrees/[worktree key]/delivery/[delivery id]/   (agent
     delivery.json     profile, stages, versions and approvals, requirement bindings, evidence, matrix, freeze
     stages/[stage]/v[N]/   copies of each recorded version   work/   drafts   readiness-[N].md
     freeze-[N].files.json  the file hashes of a recorded demo freeze
+projects/[project key]/infra/   (agentcore_infra.py; per project, shared by its worktrees)
+    registry.json     header (client, project), records, contexts, baselines, crypto inventory
+    journal.jsonl  journal.head   the hash-chained operation journal
+    ops/OP-[n].json  ops/OP-[n].plan.md   observations/OBS-[n].json
 ```
 
 The project key comes from the canonical project path (the main checkout of the repository, shared by

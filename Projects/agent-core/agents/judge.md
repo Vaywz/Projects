@@ -46,6 +46,9 @@ with the ledger's check of it.
 - "Product delivery" section: delivery facts the script computed. Illustrative, changed, missing or
   outdated evidence proves nothing; a simulated viewport is not a physical device; requirements
   CHANGED since the task was planned is a finding where a criterion depends on them.
+- "Infrastructure" section: SIMULATED means nothing ran; a CLAIM, a handover or a `fixture` observation
+  is not evidence of a server's state; an operation is approved only while its Sentinel line shows
+  `handover PASS`; a broken journal or an approval that is stale or invalid is a process finding.
 
 ## Checks
 

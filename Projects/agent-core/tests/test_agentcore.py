@@ -664,7 +664,7 @@ class Workflows(unittest.TestCase):
         files = sorted((PLUGIN / "skills" / "specialized-workflows" / "references" / "workflows").glob("*.md"))
         self.assertEqual({f.stem for f in files}, {"architecture", "backend", "frontend", "ux-ui", "database", "qa",
                                                    "devops", "security", "performance", "seo", "visual-qa", "penpot",
-                                                   "product-delivery"})
+                                                   "product-delivery", "crypto-readiness"})
         for f in files:
             fm, body = frontmatter(f)
             self.assertEqual(fm.get("name"), f.stem)
@@ -1655,13 +1655,14 @@ def frontmatter(path):
 
 class Definitions(unittest.TestCase):
     def test_read_only_agents(self):
-        for name in ("judge", "observer"):
+        for name in ("judge", "observer", "devops"):
             fm, _ = frontmatter(PLUGIN / "agents" / (name + ".md"))
             self.assertEqual({t.strip() for t in fm["tools"].split(",")}, {"Read", "Glob", "Grep"}, name)
 
     def test_agent_tools_and_limits(self):
         fm, _ = frontmatter(PLUGIN / "agents" / "concierge.md")
-        self.assertTrue(fm["tools"].startswith("Agent(agent-core:executor, agent-core:judge, agent-core:observer)"))
+        self.assertTrue(fm["tools"].startswith("Agent(agent-core:executor, agent-core:judge, agent-core:observer, "
+                                               "agent-core:devops)"))
         for forbidden in ("SendMessage", "Edit", "Write", "WebFetch"):
             self.assertNotIn(forbidden, fm["tools"])
         rules = (PLUGIN / "agents" / "concierge.md").read_text(encoding="utf-8")
@@ -1672,7 +1673,8 @@ class Definitions(unittest.TestCase):
         fm, _ = frontmatter(PLUGIN / "agents" / "executor.md")
         self.assertNotIn("Agent", fm["tools"])
         expected = {"concierge": ("sonnet", "medium", None), "executor": ("sonnet", "medium", "20"),
-                    "judge": ("sonnet", "medium", "8"), "observer": ("haiku", "low", "6")}
+                    "judge": ("sonnet", "medium", "8"), "observer": ("haiku", "low", "6"),
+                    "devops": ("sonnet", "medium", "10")}
         for name, (model, effort, turns) in expected.items():
             fm, _ = frontmatter(PLUGIN / "agents" / (name + ".md"))
             self.assertEqual((fm.get("model"), fm.get("effort"), fm.get("maxTurns")), (model, effort, turns), name)
@@ -1694,7 +1696,7 @@ class Definitions(unittest.TestCase):
         self.assertFalse(any("*" in x for x in tools), "no wildcard grant")
         denied = {x.strip() for x in fm["disallowedTools"].split(",")}
         self.assertEqual(denied, {"mcp__penpot__submit_feedback", "mcp__penpot__import_image"})
-        for name in ("judge", "observer", "concierge"):
+        for name in ("judge", "observer", "concierge", "devops"):
             fm, _ = frontmatter(PLUGIN / "agents" / (name + ".md"))
             self.assertNotIn("mcp__", fm["tools"], name)
             self.assertEqual(fm.get("disallowedTools"), "mcp__penpot__*", name)
@@ -2366,16 +2368,16 @@ class Migration(LedgerTestCase):
     def test_manifests_and_layout_agree(self):
         plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(set(plugin), {"name", "version", "description", "author", "keywords"})
-        self.assertEqual(plugin["version"], "0.7.0")
+        self.assertEqual(plugin["version"], "0.8.0")
         market = json.loads((PLUGIN / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual([(p["name"], p["source"]) for p in market["plugins"]], [("agent-core", "./")])
         self.assertEqual(sorted(p.stem for p in (PLUGIN / "agents").glob("*.md")),
-                         ["concierge", "executor", "judge", "observer"], "no new agent")
+                         ["concierge", "devops", "executor", "judge", "observer"], "0.8.0 adds only devops")
         self.assertEqual(len(list((PLUGIN / "skills" / "specialized-workflows" / "references" / "workflows")
-                                  .glob("*.md"))), 13, "the twelve playbooks of 0.6.0 and product-delivery")
+                                  .glob("*.md"))), 14, "the thirteen playbooks of 0.7.0 and crypto-readiness")
         self.assertEqual(len(list((PLUGIN / "skills" / "specialized-workflows" / "references" / "stacks")
                                   .glob("*.md"))), 11)
-        for adr in ("0012", "0013", "0014"):
+        for adr in ("0012", "0013", "0014", "0015"):
             self.assertTrue(list((PLUGIN / "docs" / "decisions").glob(adr + "-*.md")), adr)
 
 
@@ -2991,7 +2993,7 @@ class DeliveryLayout(unittest.TestCase):
     def test_progressive_disclosure_and_no_new_agent_or_skill(self):
         refs = PLUGIN / "skills" / "specialized-workflows" / "references"
         names = {p.stem for p in (refs / "workflows").glob("*.md")}
-        self.assertEqual(names, ORIGINAL_PLAYBOOKS | {"product-delivery"})
+        self.assertEqual(names, ORIGINAL_PLAYBOOKS | {"product-delivery", "crypto-readiness"})
         stages = {p.stem for p in (refs / "delivery").glob("*.md")}
         self.assertEqual(stages, {"requirements", "research", "ux-mapping", "brand-system", "use-cases",
                                   "qa-evidence", "demo-freeze"})
@@ -3006,6 +3008,574 @@ class DeliveryLayout(unittest.TestCase):
         self.assertIn("never in fast mode", (PLUGIN / "agents" / "concierge.md").read_text(encoding="utf-8"))
         self.assertTrue(list((PLUGIN / "docs" / "decisions").glob("0014-*.md")))
 
+
+
+# ---------- 0.8.0 Infrastructure Governance (synthetic fixtures only: no server, network or credential is used) ----------
+
+INFRA = PLUGIN / "lib" / "agentcore_infra.py"
+CHANGE_OP = {"target": "web-prod", "environment": "production", "operation": "restart", "params": {"service": "nginx"},
+             "reason": "apply the reviewed tls settings", "expected_effect": "nginx serves the new settings",
+             "affected_services": ["nginx"], "risks": ["a short interruption"], "preconditions": ["config validated"],
+             "current_state": "nginx active", "desired_state": "nginx active with the new settings",
+             "steps": ["restart nginx"], "verification": ["health check passes"],
+             "rollback": ["restore the previous config and restart"], "stop_conditions": ["the health check fails"],
+             "playbook": "deployment-preparation"}
+
+
+def iso_now(hours=0):
+    import datetime as _dt
+    return (_dt.datetime.now().astimezone() - _dt.timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
+class InfraCase(LedgerTestCase):
+    """A temporary project and runtime with a synthetic registry: client acme, project shop."""
+
+    def I(self, *args, stdin=None, cwd=None):
+        return self.env.run(INFRA, *args, stdin=stdin, cwd=cwd)
+
+    def Iok(self, *args, stdin=None, cwd=None):
+        code, out, err = self.I(*args, stdin=stdin, cwd=cwd)
+        self.assertEqual(code, 0, (args, out, err))
+        return out
+
+    def registry(self, env="production", caps=("service-status", "restart", "config-metadata"), rid="web-prod",
+                 verify=True, extra=None):
+        e = self.env
+        (e.project / "deploy").mkdir(exist_ok=True)
+        e.write("deploy/nginx.conf", "server { # %s web }\n" % env)
+        if "No infrastructure registry" in self.I("status")[1]:
+            self.Iok("init", "--client", "acme", "--project", "shop", "--user", "yes, the acme shop")
+        rec = {"id": rid, "environment": env, "kind": "server", "component": "shop", "services": ["nginx", "app"],
+               "config_refs": ["deploy/nginx.conf"], "capabilities": list(caps), "playbooks": ["deployment-preparation"],
+               "credential_refs": ["vault:kv/shop/prod"], "risks": ["single node"]}
+        if env != "unknown":
+            rec["env_source"] = "config:deploy/nginx.conf"
+        rec.update(extra or {})
+        self.Iok("record", "add", "--stdin", stdin=json.dumps(rec))
+        if verify and env != "unknown":
+            self.Iok("record", "verify", rid, "--user", "yes, that is our %s web server" % env)
+
+    def observe(self, rid="web-prod", source="user", hours=0, **facts):
+        data = dict({"observed_at": iso_now(hours), "deployment_version": "1.4.2"}, **facts)
+        args = ["observe", rid, "--stdin", "--source", source] + (["--user", "this is what I see"] if source == "user"
+                                                                  else [])
+        out = self.Iok(*args, stdin=json.dumps(data))
+        return re.search(r"OBSERVATION (OBS-\d+)", out).group(1)
+
+    def propose(self, op=None, *extra):
+        code, out, err = self.I("propose", "--stdin", *extra, stdin=json.dumps(op or CHANGE_OP))
+        self.assertEqual(code, 0, (out, err))
+        return re.search(r"OPERATION (OP-\d+)", out).group(1)
+
+    def review_sha(self, oid):
+        return re.search(r"REVIEW SHA256 ([0-9a-f]{64})", self.Iok("review", oid)).group(1)
+
+    def approve(self, oid, go="go ahead with that restart"):
+        return self.I("approve", oid, "--go", go, "--sha", self.review_sha(oid)[:12])
+
+    def infra_dir(self):
+        return next((self.env.runtime / "projects").iterdir()) / "infra"
+
+    def journal(self):
+        return [json.loads(x) for x in (self.infra_dir() / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+class InfraRegistry(InfraCase):
+    def test_registry_creation_and_validation(self):
+        self.registry()
+        out = self.Iok("record", "show", "web-prod")
+        self.assertIn("verified", out)
+        self.assertIn("vault:kv/shop/prod", out)
+        bad = [({"id": "x1", "kind": "server", "component": "a", "port": 22}, "unknown record field"),
+               ({"id": "X!", "kind": "server", "component": "a"}, "record id"),
+               ({"id": "x1", "kind": "server", "component": "a", "capabilities": ["shell"]}, "not typed operations"),
+               ({"id": "x1", "kind": "server", "component": "a", "environment": "staging"}, "without env_source"),
+               ({"id": "x1", "kind": "server", "component": "a", "environment": "staging",
+                 "env_source": "config:deploy/nginx.conf"}, "does not name the environment"),
+               ({"id": "x1", "kind": "server", "component": "a", "environment": "testing", "env_source": "user"},
+                "user's own words"),
+               ({"id": "x1", "kind": "server", "component": "a", "credential_refs": ["hunter2"]}, "SCHEME:LOCATOR"),
+               ({"id": "x1", "kind": "server", "component": "a", "password": "x"}, "never the secret"),
+               ({"id": "x1", "kind": "server", "component": "a", "notes": "db postgres://app:s3cret@db/shop"},
+                "looks like a secret")]
+        for rec, why in bad:
+            code, out, err = self.I("record", "add", "--stdin", stdin=json.dumps(rec))
+            self.assertEqual(code, 1, rec)
+            self.assertIn(why, err, rec)
+        self.assertNotIn("s3cret", json.dumps(self.journal()))
+        # an explicit classification needs the user's words; reclassifying needs them again
+        rec = {"id": "db-test", "kind": "database", "component": "shop", "environment": "testing", "env_source": "user"}
+        self.Iok("record", "add", "--stdin", "--user", "db-test is our testing database", stdin=json.dumps(rec))
+        code, _, err = self.I("record", "add", "--stdin", stdin=json.dumps(dict(rec, environment="production")))
+        self.assertIn("reclassifying", err)
+        # changing a verified record makes it stale until it is verified again
+        self.Iok("record", "add", "--stdin", stdin=json.dumps({
+            "id": "web-prod", "environment": "production", "env_source": "config:deploy/nginx.conf", "kind": "server",
+            "component": "shop", "services": ["nginx"]}))
+        self.assertIn("stale", self.Iok("record", "show", "web-prod"))
+
+    def test_client_and_project_isolation(self):
+        self.registry()
+        code, _, err = self.I("record", "add", "--stdin", stdin=json.dumps(
+            {"id": "x1", "client": "globex", "kind": "server", "component": "a"}))
+        self.assertIn("never moved between clients", err)
+        code, _, err = self.I("init", "--client", "globex", "--project", "shop", "--user", "switch")
+        self.assertIn("never moved to another client", err)
+        other = self.env.root / "other-project"
+        other.mkdir()
+        self.assertIn("No infrastructure registry", self.Iok("status", cwd=other))
+        self.assertEqual(self.I("record", "show", "web-prod", cwd=other)[0], 1)
+        (other / "rec.json").write_text(json.dumps({"id": "x1", "kind": "server", "component": "a"}), encoding="utf-8")
+        code, _, err = self.I("record", "add", "--file", str(other / "rec.json"))
+        self.assertIn("reads no other project's or client's files", err)
+
+    def test_explicit_context_registration(self):
+        self.registry()
+        e = self.env
+        e.write("docs-ops.md", "# Ops conventions\nDeploy in the morning.\n")
+        self.Iok("context", "register", "--layer", "project", "--path", "docs-ops.md", "--provenance", "team wiki copy")
+        company = e.root / "company"
+        company.mkdir()
+        (company / "policy.md").write_text("# Company policy\n", encoding="utf-8")
+        code, _, err = self.I("context", "register", "--layer", "company", "--path", str(company / "policy.md"),
+                              "--provenance", "company handbook")
+        self.assertIn("user's own words", err)
+        self.Iok("context", "register", "--layer", "company", "--path", str(company / "policy.md"), "--provenance",
+                 "company handbook", "--user", "use our company handbook")
+        for path in (str(company), str(company / "missing.md")):
+            code, _, err = self.I("context", "register", "--layer", "company", "--path", path, "--provenance", "p",
+                                  "--user", "ok")
+            self.assertIn("never a folder", err)
+        (company / ".env").write_text("A=1\n", encoding="utf-8")
+        self.assertEqual(self.I("context", "register", "--layer", "client", "--path", str(company / ".env"),
+                                "--provenance", "p", "--user", "ok")[0], 1)
+        code, _, err = self.I("context", "register", "--layer", "project", "--path", str(company / "policy.md"),
+                              "--provenance", "p", "--user", "ok")
+        self.assertIn("lives in this project", err)
+        e.write("prod.md", "# Production notes\n")
+        self.Iok("context", "register", "--layer", "environment", "--scope", "production", "--path", "prod.md",
+                 "--provenance", "ops")
+        out = self.Iok("context", "list", "--environment", "staging")
+        self.assertNotIn("prod.md", out)
+        self.assertLess(out.index("core"), out.index("company"))
+        self.assertLess(out.index("company "), out.index("docs-ops.md"))
+        e.write("prod.md", "# Production notes, edited\n")
+        self.assertIn("CHANGED since registration", self.Iok("context", "list", "--environment", "production"))
+
+
+class InfraOperations(InfraCase):
+    def test_restricted_operation_and_parameter_validation(self):
+        self.registry()
+        cases = [(dict(CHANGE_OP, operation="shell"), "no generic command"),
+                 (dict(CHANGE_OP, params={"service": "nginx; rm -rf /"}), "not listed"),
+                 (dict(CHANGE_OP, params={"service": "postgres"}), "not listed"),
+                 (dict(CHANGE_OP, params={"service": "nginx", "command": "uptime"}), "takes no parameter"),
+                 (dict(CHANGE_OP, params={}), "needs the parameter"),
+                 (dict(CHANGE_OP, operation="log-excerpt", params={"service": "nginx", "lines": 5000}), "whole number"),
+                 (dict(CHANGE_OP, operation="deploy", params={"component": "shop", "version": "$(id)"}),
+                  "not a plain version"),
+                 (dict(CHANGE_OP, target="db-9"), "no infrastructure record"),
+                 (dict(CHANGE_OP, environment="prod"), "must state the environment"),
+                 (dict(CHANGE_OP, reason="token=abcd1234efgh"), "looks like a secret")]
+        for op, why in cases:
+            code, out, err = self.I("propose", "--stdin", stdin=json.dumps(op))
+            self.assertEqual(code, 1, op)
+            self.assertIn(why, err, op)
+        oid = self.propose(dict(CHANGE_OP, operation="deploy", params={"component": "shop", "version": "1.5.0"}))
+        out = self.I("check", oid)[1]
+        self.assertRegex(out, r"capability\s+FAIL deploy is not listed")
+        self.assertIn("handover: DENY", out)
+        self.assertEqual([x["kind"] for x in self.journal() if x.get("op") == oid], ["proposed"],
+                         "a Sentinel check approves and records nothing")
+
+    def test_unknown_environment_is_never_safe(self):
+        self.registry(env="unknown", rid="box-1", caps=("service-status",))
+        op = {"target": "box-1", "environment": "unknown", "operation": "service-status",
+              "params": {"service": "nginx"}, "reason": "identify the box"}
+        oid = self.propose(op)
+        self.Iok("simulate", oid)
+        out = self.I("check", oid)[1]
+        self.assertIn("approve: DENY", out)
+        self.assertIn("identify it before anything but a dry run", out)
+        code, _, err = self.I("record", "verify", "box-1", "--user", "yes")
+        self.assertIn("unknown environment", err)
+        e = self.env.start("standard")
+        code, _, err = e.T("add-task", "T1", "--title", "Look at box-1", "--instructions", "x", "--accept", "y",
+                           "--infra", "box-1")
+        self.assertIn("needs strict mode", err, "an unknown environment is treated like production")
+
+    def test_production_approval_requirements(self):
+        self.registry()
+        oid = self.propose(dict(CHANGE_OP, rollback=["none"]))
+        code, _, err = self.I("approve", oid, "--go", "yes", "--sha", "0" * 12)
+        self.assertIn("never shown", err)
+        code, _, err = self.approve(oid)
+        self.assertIn("rollback (none given)", err)
+        oid = self.propose()
+        code, _, err = self.approve(oid)
+        self.assertIn("current state is not verified", err)
+        self.observe(source="fixture")
+        code, _, err = self.approve(oid)
+        self.assertIn("non-synthetic", err, "a synthetic fixture never stands for the real state")
+        self.observe(source="user", hours=30)
+        code, _, err = self.approve(oid)
+        self.assertIn("last 24 hours", err)
+        self.observe(source="user")
+        self.review_sha(oid)
+        code, _, err = self.I("approve", oid, "--go", "go ahead", "--sha", "abcdef123456")
+        self.assertIn("first 12+ characters", err)
+        code, _, err = self.approve(oid, go="apply the reviewed tls settings")
+        self.assertIn("repeats the original request or the operation's own reason", err)
+        code, out, err = self.approve(oid)
+        self.assertEqual(code, 0, err)
+        out = self.I("check", oid)[1]
+        self.assertIn("handover: PASS", out)
+        self.assertIn("run: DENY", out, "no remote executor exists")
+        code, _, err = self.I("run", oid)
+        self.assertIn("remote execution is deferred", err)
+        self.Iok("handover", oid)
+        code, _, err = self.I("handover", oid)
+        self.assertIn("approval was used", err)
+        code, _, err = self.approve(oid, go="yes, do it again")
+        self.assertEqual(code, 1, "a handed-over operation is never approved again")
+        self.assertIn("a new run needs a new operation", err)
+        self.assertIn("handover: DENY", self.I("check", oid)[1])
+
+    def test_approval_binding_and_invalidation(self):
+        self.registry()
+        self.env.write("deploy/stage.conf", "staging\n")
+        self.Iok("record", "add", "--stdin", stdin=json.dumps({
+            "id": "web-stage", "environment": "staging", "env_source": "config:deploy/stage.conf", "kind": "server",
+            "component": "shop", "services": ["nginx"], "capabilities": ["restart"]}))
+        self.Iok("record", "verify", "web-stage", "--user", "yes, staging")
+        self.observe()
+        self.observe(rid="web-stage")
+        stage = self.propose(dict(CHANGE_OP, target="web-stage", environment="staging"))
+        self.assertEqual(self.approve(stage)[0], 0)
+        prod = self.propose()
+        self.assertIn("none: the user has not approved", self.I("check", prod)[1],
+                      "a staging approval never authorizes production")
+        self.assertEqual(self.approve(prod)[0], 0)
+        self.assertIn("handover: PASS", self.I("check", prod)[1])
+        self.observe()  # a newer observation changes the state the approval was bound to
+        out = self.I("check", prod)[1]
+        self.assertRegex(out, r"approval\s+FAIL invalid")
+        self.assertIn("state_sha256 changed", out)
+        prod2 = self.propose()
+        self.assertEqual(self.approve(prod2)[0], 0)
+        self.Iok("record", "add", "--stdin", stdin=json.dumps({  # the record changes
+            "id": "web-prod", "environment": "production", "env_source": "config:deploy/nginx.conf", "kind": "server",
+            "component": "shop", "services": ["nginx", "app", "worker"], "config_refs": ["deploy/nginx.conf"],
+            "capabilities": ["service-status", "restart", "config-metadata"], "playbooks": ["deployment-preparation"]}))
+        self.assertIn("record_sha256 changed", self.I("check", prod2)[1])
+
+    def test_approval_expires(self):
+        self.registry()
+        self.observe()
+        oid = self.propose()
+        self.assertEqual(self.approve(oid)[0], 0)
+        sys.path.insert(0, str(PLUGIN / "lib"))
+        old_cwd, old_env = os.getcwd(), os.environ.get("AGENTCORE_RUNTIME_DIR")
+        try:
+            os.environ["AGENTCORE_RUNTIME_DIR"] = str(self.env.runtime)
+            os.chdir(str(self.env.project))
+            import importlib
+            import agentcore_infra as im
+            importlib.reload(im)
+            self.assertEqual(im.approval_state(im.load_registry(), im.load_op(oid))[0], "valid")
+            im.config = lambda: dict(im.DEFAULTS, max_approval_age_hours=-1)
+            st, why = im.approval_state(im.load_registry(), im.load_op(oid))
+            self.assertEqual(st, "stale", why)
+        finally:
+            os.chdir(old_cwd)
+            if old_env is None:
+                os.environ.pop("AGENTCORE_RUNTIME_DIR", None)
+            else:
+                os.environ["AGENTCORE_RUNTIME_DIR"] = old_env
+        (self.env.runtime / "config.json").write_text(json.dumps({"infrastructure": {"max_approval_age_hours": 100000}}),
+                                                      encoding="utf-8")
+        self.assertIn("valid for 168 hours", self.approve(self.propose())[1], "the ceiling holds")
+
+    def test_proposed_simulated_executed_and_claimed_stay_apart(self):
+        self.registry(env="local", rid="dev-box", caps=("config-metadata", "restart"))
+        read = self.propose({"target": "dev-box", "environment": "local", "operation": "config-metadata",
+                             "params": {"path": "deploy/nginx.conf"}, "reason": "hash the config"})
+        self.Iok("simulate", read)
+        out = self.Iok("run", read)
+        sha = hashlib.sha256((self.env.project / "deploy" / "nginx.conf").read_bytes()).hexdigest()
+        self.assertIn(sha, out)
+        change = self.propose(dict(CHANGE_OP, target="dev-box", environment="local",
+                                   playbook="service-configuration-review"))
+        self.Iok("simulate", change)
+        self.Iok("report", change, "--by", "agent", "--status", "succeeded", "--text", "looks restarted")
+        kinds = [(x["kind"], x.get("op")) for x in self.journal() if x.get("op")]
+        self.assertIn(("simulated", read), kinds)
+        self.assertIn(("executed", read), kinds)
+        self.assertIn(("claim", change), kinds)
+        self.assertNotIn(("executed", change), kinds, "a claim is never recorded as execution")
+        status = self.Iok("show", change)
+        self.assertIn("simulated 1 time(s): nothing ran", status)
+        self.assertIn("claimed succeeded by agent (unverified)", status)
+        for _ in range(2):
+            self.Iok("simulate", change)
+        code, _, err = self.I("simulate", change)
+        self.assertIn("dry runs used", err, "dry runs are bounded too")
+
+    def test_failed_operation_needs_a_new_observation(self):
+        self.registry()
+        self.observe()
+        first = self.propose()
+        self.Iok("report", first, "--by", "user", "--status", "failed", "--text", "it did not come back up")
+        second = self.propose()
+        self.assertIn("observe the actual state again", self.I("check", second)[1])
+        self.observe()
+        self.assertIn("the state was observed again since", self.I("check", second)[1])
+
+
+class InfraAuditAndSentinel(InfraCase):
+    def test_journal_is_chained_and_redacts(self):
+        self.registry()
+        self.observe(log_excerpt="started\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz0123\npassword=hunter22\nok")
+        obs = json.loads((self.infra_dir() / "observations" / "OBS-1.json").read_text(encoding="utf-8"))
+        self.assertNotIn("abcdefghijklmnop", obs["log_excerpt"])
+        self.assertNotIn("hunter22", obs["log_excerpt"])
+        self.assertIn("[REDACTED]", obs["log_excerpt"])
+        self.propose()
+        self.assertIn("INTACT", self.Iok("journal", "verify"))
+        jp = self.infra_dir() / "journal.jsonl"
+        lines = jp.read_text(encoding="utf-8").splitlines()
+        tampered = json.loads(lines[2])
+        tampered["at"] = "2020-01-01T00:00:00+00:00"
+        jp.write_text("\n".join(lines[:2] + [json.dumps(tampered)] + lines[3:]) + "\n", encoding="utf-8")
+        code, out, _ = self.I("journal", "verify")
+        self.assertEqual(code, 1)
+        self.assertIn("BROKEN: entry 3", out)
+        jp.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+        self.assertIn("journal.head names entry", self.I("journal", "verify")[1], "a removed last entry is detected")
+        jp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertEqual(self.I("journal", "verify")[0], 0)
+        entries = self.journal()
+        self.assertTrue(all("hunter22" not in json.dumps(x) for x in entries))
+        proposed = [x for x in entries if x["kind"] == "proposed"][0]
+        for field in ("op", "client", "project", "environment", "target", "operation", "params", "reason", "risk",
+                      "payload_sha256", "hash", "prev", "seq", "at"):
+            self.assertIn(field, proposed)
+
+    def test_sentinel_scope_budget_and_ledger_task(self):
+        self.registry()
+        e = self.env.start("standard")
+        code, _, err = e.T("add-task", "T1", "--title", "Restart", "--instructions", "x", "--accept", "y",
+                           "--infra", "web-prod")
+        self.assertIn("needs strict mode", err)
+        e.start("strict")
+        e.task("T1", ("nginx restart planned and approved",), "--infra", "web-prod", "--workflow", "devops", "--risky")
+        self.Iok("record", "add", "--stdin", stdin=json.dumps({
+            "id": "web-2", "environment": "production", "env_source": "config:deploy/nginx.conf", "kind": "server",
+            "component": "shop", "services": ["nginx"], "capabilities": ["restart"]}))
+        code, _, err = self.I("propose", "--stdin", "--ledger", e.ledger, "--task", "T1",
+                              stdin=json.dumps(dict(CHANGE_OP, target="web-2")))
+        self.assertIn("outside the task's scope", err)
+        oid = self.propose(CHANGE_OP, "--ledger", e.ledger, "--task", "T1")
+        self.assertRegex(self.I("check", oid)[1], r"scope\s+PASS task T1, revision 1, mode strict")
+        cfg = self.env.runtime / "config.json"
+        cfg.write_text(json.dumps({"infrastructure": {"max_ops_per_task": 2}}), encoding="utf-8")
+        self.propose(CHANGE_OP, "--ledger", e.ledger, "--task", "T1")
+        third = self.propose(CHANGE_OP, "--ledger", e.ledger, "--task", "T1")
+        self.assertRegex(self.I("check", third)[1], r"budget\s+FAIL 3 of 2 operations")
+        cfg.write_text("{}", encoding="utf-8")
+        # a requirement revision invalidates an approval bound to the earlier revision
+        self.observe()
+        fourth = self.propose(CHANGE_OP, "--ledger", e.ledger, "--task", "T1")
+        code, _, err = self.approve(fourth, go="yes restart it, I checked the review")
+        self.assertEqual(code, 0, err)
+        out = e.ok("intent", "add", "--source", "user", "--kind", "change", "--task", "T1", "--text",
+                   "also keep the old config as a backup")
+        uid = re.search(r"\b(U\d+)\b", out).group(1)
+        e.ok("revise", "T1", "--intent", uid, "--accept", "nginx restart planned, approved, old config kept")
+        self.assertIn("revision changed", self.I("check", fourth)[1])
+        # the DevOps agent once per attempt; the review package and the audit report the operations
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "devops")
+        e.ok("finish", inv, "--status", "completed")
+        code, _, err = e.T("invoke", "T1", "--role", "devops")
+        self.assertIn("already had its DevOps agent", err)
+        e.evidence("T1")
+        pkg = Path(e.show("T1")["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        self.assertIn("## Infrastructure", pkg)
+        self.assertIn("%s change restart on web-prod (production), risk critical" % oid, pkg)
+        self.assertIn("journal: intact", pkg)
+        code, out, _ = e.T("audit")
+        self.assertEqual(code, 1)
+        self.assertIn("approval invalid", out)
+
+    def test_devops_role_rules(self):
+        e = self.env.start("fast")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        code, _, err = e.T("invoke", "T1", "--role", "devops")
+        self.assertIn("fast mode never starts the DevOps agent", err)
+        e.start("standard")
+        e.task("T1")
+        e.task("T2", ("the deployment plan is written",), "--workflow", "devops")
+        e.ok("set", "T1", "dispatched")
+        code, _, err = e.T("invoke", "T1", "--role", "devops")
+        self.assertIn("works only on an infrastructure task", err)
+        e.ok("set", "T2", "dispatched")
+        inv = e.invoke("T2", "devops")
+        e.ok("finish", inv, "--status", "completed")
+        planning = json.loads(e.ok("budget"))["hard_limits_enforced_by_the_ledger"]["planning"]
+        self.assertEqual((planning["used"], planning["devops"]), (1, 1), "the DevOps agent uses the planning budget")
+
+
+class InfraDriftCryptoKnowledge(InfraCase):
+    def test_drift_confirmed_missing_and_stale(self):
+        self.registry()
+        self.assertIn("NO BASELINE", self.I("drift", "web-prod")[1])
+        base = self.observe(config_sha256={"deploy/nginx.conf": "a" * 64},
+                            certificate={"subject": "CN=shop", "not_after": "2027-01-01"})
+        self.Iok("baseline", "web-prod", "--observation", base, "--user", "that is the approved state")
+        self.observe(config_sha256={"deploy/nginx.conf": "a" * 64})
+        code, out, _ = self.I("drift", "web-prod")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"certificate\s+MISSING")
+        self.assertRegex(out, r"deployment_version\s+UNCHANGED")
+        self.observe(source="fixture", deployment_version="1.5.0")
+        code, out, _ = self.I("drift", "web-prod")
+        self.assertEqual(code, 0)
+        self.assertIn("POSSIBLE DRIFT", out)
+        self.observe(deployment_version="1.5.0", environment="staging")
+        code, out, _ = self.I("drift", "web-prod", "--json")
+        self.assertEqual(code, 1)
+        states = {f["field"]: f["state"] for f in json.loads(out)["fields"]}
+        self.assertEqual((states["deployment_version"], states["environment"]), ("DRIFT", "DRIFT"))
+        registry = json.loads((self.infra_dir() / "registry.json").read_text(encoding="utf-8"))
+        self.assertEqual(registry["records"]["web-prod"]["environment"], "production", "drift corrects nothing")
+        self.assertNotIn("1.5.0", json.dumps(registry["baselines"]))
+
+    def test_read_restrictions_and_exclusions(self):
+        e = self.env
+        (e.project / ".claude").mkdir()
+        (e.project / ".claude" / "settings.json").write_text(json.dumps(
+            {"permissions": {"deny": ["Read(./secrets/**)"]}}), encoding="utf-8")
+        (e.project / "secrets").mkdir()
+        (e.project / "secrets" / "prod.conf").write_text("production\n", encoding="utf-8")
+        # The fixture value is synthetic; it would be refused as a secret if the file were read at all.
+        (e.project / "secrets" / "notes.md").write_text("# notes\npassword = fixture-only\n", encoding="utf-8")
+        self.registry(env="local", rid="dev-box", caps=("config-metadata",))
+        code, _, err = self.I("record", "add", "--stdin", stdin=json.dumps({
+            "id": "dev-box", "environment": "local", "env_source": "config:deploy/nginx.conf", "kind": "server",
+            "component": "shop", "config_refs": ["secrets/prod.conf"]}))
+        self.assertIn("Read-denied", err)
+        code, _, err = self.I("context", "register", "--layer", "project", "--path", "secrets/notes.md",
+                              "--provenance", "p")
+        self.assertIn("Read-denied", err)
+        self.assertNotIn("holds a secret", err, "the read policy is applied before any byte of the file is read")
+        oid = self.propose({"target": "dev-box", "environment": "local", "operation": "config-metadata",
+                            "params": {"path": "deploy/nginx.conf"}, "reason": "hash it"})
+        self.assertEqual(e.run(KNOWLEDGE, "exclude", "--add", "deploy")[0], 0)
+        code, out, err = self.I("run", oid)
+        self.assertEqual(code, 1)
+        self.assertIn("excluded or Read-denied", out + err)
+
+    def test_crypto_readiness_metadata(self):
+        self.registry()
+        items = [{"category": "tls-certificate", "item": "TLS certificate shop.example.org", "algorithm": "ECDSA P-256",
+                  "target": "web-prod", "location": "load balancer", "owner": "ops", "change_method": "auto",
+                  "advisory_refs": ["https://example.org/advisory (2026-12-01)"], "review_by": "2000-01-01"},
+                 {"category": "crypto-library", "item": "openssl in the app image", "library": "openssl 3.0",
+                  "algorithm": "AES-256-GCM"},
+                 {"category": "ssh-auth", "item": "deploy key", "algorithm": "ssh-rsa", "key_size": 1024,
+                  "change_method": "manual"},
+                 {"category": "protocol", "item": "hybrid key exchange", "algorithm": "X25519MLKEM768"}]
+        self.Iok("crypto", "add", "--stdin", stdin="notes\n```agentcore-crypto\n%s\n```\n" % json.dumps(items))
+        report = json.loads(self.Iok("crypto", "report", "--json"))
+        self.assertEqual(report["items"], 4)
+        fam = report["by_family"]
+        self.assertEqual(fam["classical public-key (vulnerable to a large quantum computer)"], 1)
+        self.assertEqual(fam["legacy or weak"], 1)
+        self.assertEqual(fam["symmetric, hash or password hashing"], 1)
+        self.assertEqual(fam["hybrid post-quantum"], 1)
+        self.assertEqual(report["review_overdue"], ["CR-1"])
+        self.assertIn("dated sources", report["note"])
+        for bad, why in (({"category": "ssh-auth", "item": "key",
+                           "notes": "-----BEGIN OPENSSH PRIVATE KEY-----"}, "looks like a secret"),
+                         ({"category": "ssh-auth", "item": "key", "private_key": "x"}, "never the secret"),
+                         ({"category": "tls", "item": "x"}, "category is one of"),
+                         ({"category": "protocol", "item": "x", "advisory_refs": ["http://x"]}, "https URL")):
+            code, _, err = self.I("crypto", "add", "--stdin", stdin=json.dumps(bad))
+            self.assertIn(why, err, bad)
+
+    def test_knowledge_integration_is_bounded(self):
+        self.registry()
+        self.Iok("record", "add", "--stdin", stdin=json.dumps({
+            "id": "db-prod", "environment": "production", "env_source": "config:deploy/nginx.conf",
+            "kind": "database", "component": "shop", "risks": ["no replica"]}))  # unverified: never indexed
+        self.assertEqual(self.env.run(KNOWLEDGE, "init")[0], 0)
+        code, insp, err = self.env.run(KNOWLEDGE, "inspect", "infrastructure:web-prod")
+        self.assertEqual(code, 0, err)
+        self.assertIn("applies_to", insp)
+        self.assertIn("risk:web-prod-1", insp)
+        self.assertNotIn("vault:", insp, "credential references never reach the index")
+        self.assertNotEqual(self.env.run(KNOWLEDGE, "inspect", "infrastructure:db-prod")[0], 0)
+        plain = json.loads(self.env.run(KNOWLEDGE, "context", "--text", "restart nginx on the shop server",
+                                        "--json")[1])
+        self.assertFalse([i for i in plain["items"] + plain["related"]
+                          if i["id"].startswith(("infrastructure:", "risk:"))])
+        self.assertIn("SKIPPED", self.env.run(KNOWLEDGE, "context", "--text", "restart nginx shop server",
+                                              "--workflow", "devops", "--mode", "fast")[1])
+        fast = json.loads(self.env.run(KNOWLEDGE, "context", "--text", "restart nginx shop server", "--workflow",
+                                       "devops", "--mode", "fast", "--force", "--json")[1])
+        self.assertFalse([i for i in fast["items"] + fast["related"] if i["id"].startswith("infrastructure:")],
+                         "even a forced fast retrieval brings no infrastructure")
+        infra = json.loads(self.env.run(KNOWLEDGE, "context", "--text", "restart nginx on the shop server",
+                                        "--workflow", "devops", "--json")[1])
+        self.assertIn("infrastructure:web-prod", [i["id"] for i in infra["items"]])
+
+
+class InfraFastAndMigration(InfraCase):
+    def test_fast_mode_loads_no_infrastructure(self):
+        e = self.env.start("fast")
+        code, _, err = e.T("add-task", "T1", "--title", "x", "--instructions", "y", "--accept", "z", "--infra", "web")
+        self.assertIn("fast mode loads no infrastructure context", err)
+        e.task("T1")
+        e.attempt("T1", "hello world")
+        e.ok("set", "T1", "done")
+        self.assertFalse(any((p / "infra").exists() for p in (self.env.runtime / "projects").iterdir()),
+                         "no registry was created")
+        package = Path(e.show()["evidence_records"][-1]["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("## Infrastructure", package)
+
+    def test_a_070_project_and_session_continue(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.attempt("T1", "hello world")
+        e.ok("set", "T1", "done")
+        self.assertEqual(e.T("audit")[0], 0)
+        self.assertIn("No infrastructure registry", self.Iok("status"))
+        self.assertEqual(self.env.run(KNOWLEDGE, "init")[0], 0)
+
+    def test_progressive_disclosure(self):
+        refs = PLUGIN / "skills" / "specialized-workflows" / "references"
+        books = sorted(p.stem for p in (refs / "infrastructure").glob("*.md"))
+        self.assertEqual(books, sorted(["governance", "read-only-assessment", "deployment-preparation",
+                                        "service-configuration-review", "migration-planning", "backup-verification",
+                                        "rollback-preparation", "certificate-readiness", "configuration-drift",
+                                        "incident-documentation"]))
+        for f in (refs / "infrastructure").glob("*.md"):
+            text = f.read_text(encoding="utf-8")
+            self.assertLess(len(text), 9500, f.name)
+            if f.stem != "governance":
+                for section in ("Trigger", "Preconditions", "Authorized tools", "Environments", "Approvals",
+                                "## Steps", "## Verification", "## Rollback", "## Stop conditions", "## Audit"):
+                    self.assertIn(section, text, (f.name, section))
+        self.assertIn("deploy, rollback, restart", self.Iok("playbook", "deployment-preparation"))
+        for agent in ("executor", "judge", "observer", "concierge"):
+            text = (PLUGIN / "agents" / (agent + ".md")).read_text(encoding="utf-8")
+            self.assertNotIn("agentcore-op", text, "operation details stay in the on-demand references")
+            self.assertNotIn("max_approval_age_hours", text)
+        skill = (PLUGIN / "skills" / "specialized-workflows" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("I approve", skill)
+        self.assertTrue(list((PLUGIN / "docs" / "decisions").glob("0015-*.md")))
 
 if __name__ == "__main__":
     unittest.main()

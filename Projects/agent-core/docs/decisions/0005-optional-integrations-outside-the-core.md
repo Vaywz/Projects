@@ -23,3 +23,8 @@ private data without authorisation).
 shipped ([0007](0007-specialized-workflows-as-playbooks.md),
 [0008](0008-penpot-tool-access-and-role-separation.md)). The OpenAI Observer, Codex interoperability and
 the security-readiness extension remain designs only; 0.4.0 does not implement them.
+
+**Update, 0.8.0.** The security-readiness extension is implemented as the optional, explicit
+`crypto-readiness` playbook and the crypto inventory of `lib/agentcore_infra.py`
+([0015](0015-infrastructure-governance.md)): metadata only, nothing installed, connected or changed. The
+OpenAI Observer and Codex interoperability stay out of scope.
