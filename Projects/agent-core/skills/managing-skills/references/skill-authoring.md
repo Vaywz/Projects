@@ -89,7 +89,8 @@ Checked 2026-12-08 against the subagents page.
   dispatches the agent and that it is not for general use, and test with near misses.
 - **Plugins** ignore an agent's `hooks`, `mcpServers` and `permissionMode`; this plugin's agents use
   none of them. A plugin cannot ship a CLAUDE.md: its standing rules live in the `operating-rules`
-  skill, which its agents preload through `skills`.
+  skill, which the agents that act preload through `skills`; a read-only agent carries the part its role
+  needs in its own prompt, so it does not load rules it cannot break.
 
 ## Sources
 

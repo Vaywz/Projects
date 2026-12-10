@@ -2397,7 +2397,7 @@ class Migration(LedgerTestCase):
     def test_manifests_and_layout_agree(self):
         plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(set(plugin), {"name", "version", "description", "author", "keywords"})
-        self.assertEqual(plugin["version"], "0.9.0")
+        self.assertEqual(plugin["version"], "1.0.0-rc.2")
         layout, _, market, entry = find_marketplace(PLUGIN)
         if layout == "development":  # the dev-only manifest publishes just this folder
             self.assertEqual([(p["name"], p["source"]) for p in market["plugins"]], [("agent-core", "./")])
@@ -2462,7 +2462,9 @@ class Distillation(LedgerTestCase):
         }
         headings = {k: [h.strip() for h in re.findall(r"^#+ (.+)$", v, re.M)] for k, v in headings.items()}
         found = 0
-        for agent in sorted((PLUGIN / "agents").glob("*.md")):
+        # 1.0.0-rc.1: the Concierge's dispatch procedure moved, unchanged, into references/dispatch.md, read before
+        # the first changing task; its pointers are checked like the agents' own
+        for agent in sorted((PLUGIN / "agents").glob("*.md")) + [refs / "references" / "dispatch.md"]:
             text = agent.read_text(encoding="utf-8")
             for doc, name in re.findall(r'(quality\.md|gates\.md|task-ledger)(?:,\s*| describes \(| allows \(| \()'
                                         r'"([^"]{1,80})"', text):
@@ -3818,6 +3820,158 @@ class KnowledgePolicyAfterIndexing(KnowledgeCase):
         self.assertNotIn("Candcanary", ctx)
 
 
+class KnowledgeNoRefresh(KnowledgeCase):
+    """1.0.0-rc.1: a user's "no rebuild, no refresh" is kept. --no-refresh reads the index as it is, read-only, says
+    when it is outdated, and still applies the current read policy; without the flag the commands refresh as before."""
+
+    def setUp(self):
+        super().setUp()
+        self.md("composer.json", json.dumps({"require": {"laravel/framework": "^11.0", "filament/filament": "^3"}}))
+        self.md("docs/decisions/0001-queue-mail.md", "# 0001: Queue order mail\n\nOrder mail uses the queue.\n")
+        self.md(".claude/skills/orders/SKILL.md", "---\nname: orders\ndescription: Orders endpoints.\n---\nBody.\n")
+        self.Kok("init")
+        self.kdir = Path(self.where()["knowledge_index"]).parent
+
+    def snapshot(self):
+        root = self.env.runtime
+        return sorted((str(p.relative_to(root)), p.stat().st_mtime_ns, p.stat().st_size)
+                      for p in root.rglob("*") if p.is_file())
+
+    def test_no_refresh_reads_an_outdated_index_and_writes_nothing(self):
+        self.md("docs/decisions/0002-new.md", "# 0002: Newdecision\n\nAdded after the index was built.\n")
+        self.assertIn("OUTDATED", self.Kok("status"))
+        before = self.snapshot()
+        for args in (("summary", "--no-refresh"), ("summary", "--no-refresh", "--json"), ("graph", "--no-refresh"),
+                     ("stale", "--no-refresh"), ("related", "skill:orders", "--no-refresh"),
+                     ("context", "--text", "queue order mail", "--no-refresh"),
+                     ("context", "--text", "queue order mail", "--mode", "fast", "--force", "--no-refresh")):
+            code, out, err = self.K(*args)
+            self.assertIn(code, (0, 1), (args, out, err))
+            self.assertNotIn("Newdecision", out, "%s: nothing was indexed" % (args,))
+            if "--json" not in args:
+                self.assertIn("OUTDATED, NOT REFRESHED", out, args)
+        self.assertFalse(json.loads(self.Kok("summary", "--no-refresh", "--json"))["index_up_to_date"])
+        self.assertIn("decision:", self.Kok("context", "--text", "queue order mail", "--no-refresh"),
+                      "existing permitted records are still retrieved")
+        self.assertEqual(before, self.snapshot(), "no index, profile, state or runtime file was written")
+        self.assertIn("OUTDATED", self.Kok("status"))
+        self.Kok("summary")  # without the flag it refreshes, as before
+        self.assertIn("up to date", self.Kok("status"))
+
+    def test_no_refresh_still_hides_what_the_read_policy_now_denies_or_excludes(self):
+        self.md(".claude/settings.json", json.dumps({"permissions": {"deny": ["Read(./composer.json)"]}}))
+        self.Kok("exclude", "--add", "docs")
+        before = self.snapshot()
+        out = self.Kok("summary", "--no-refresh")
+        self.assertNotIn("filament", out.lower())
+        self.assertNotIn("0001-queue-mail", out)
+        data = json.loads(self.Kok("summary", "--no-refresh", "--json"))
+        self.assertNotIn("filament", json.dumps(data).lower())
+        self.assertEqual(data["decision_records"], 0)
+        out = self.Kok("context", "--text", "queue order mail filament", "--no-refresh")
+        self.assertNotIn("decision:", out)
+        self.assertNotIn("filament/filament", out)
+        self.assertNotIn("decision:", self.Kok("related", "skill:orders", "--depth", "3", "--no-refresh"))
+        self.assertNotIn("filament", self.Kok("graph", "--no-refresh").lower())
+        self.assertEqual(before, self.snapshot(), "the policy is applied at read time, without a rebuild")
+
+    def test_no_refresh_never_builds_a_missing_index(self):
+        e = Env()
+        try:
+            (e.project / "README.md").write_text("# App\n", encoding="utf-8")
+            code, out, err = e.run(KNOWLEDGE, "summary", "--no-refresh")
+            self.assertEqual(code, 1)
+            self.assertIn("NO INDEX", out + err)
+            out = e.run(KNOWLEDGE, "context", "--text", "app", "--no-refresh")[1]
+            self.assertIn("NO RELEVANT KNOWLEDGE (no-index)", out)
+            self.assertIn("--no-refresh builds nothing", out)
+            index = json.loads(e.run(RUNTIME, "where")[1])["knowledge_index"]
+            self.assertFalse(Path(index).exists())
+        finally:
+            e.close()
+
+    def test_the_concierge_keeps_a_no_refresh_request(self):
+        text = (PLUGIN / "agents" / "concierge.md").read_text(encoding="utf-8")
+        self.assertIn("--no-refresh", text)
+        self.assertNotRegex(text, r"read-only diagnostics[^.]*`K summary`", "K summary refreshes without the flag")
+        ref = (PLUGIN / "skills" / "managing-skills" / "references" / "knowledge-engine.md").read_text(encoding="utf-8")
+        self.assertIn("--no-refresh", ref)
+
+
+class ContextBudget(unittest.TestCase):
+    """1.0.0-rc.1: role-sized context (docs/decisions/0017). Sizes are characters of the plugin's own files; the
+    safeguards each role needs stay in what it loads at start."""
+
+    def measure(self):
+        sys.path.insert(0, str(PLUGIN / "tests"))
+        try:
+            import context_size
+        finally:
+            sys.path.remove(str(PLUGIN / "tests"))
+        return context_size.measure(PLUGIN)
+
+    def test_startup_context_stays_within_its_ceilings(self):
+        m = self.measure()
+        self.assertLessEqual(m["concierge_session_chars"], 45000, "the Concierge's start grew back")
+        for name, most in (("judge", 8000), ("observer", 6500), ("devops", 5000), ("executor", 20000)):
+            self.assertLessEqual(m["subagent_startup_chars"][name], most, name)
+        self.assertLessEqual(m["every_session_listing_chars"], 9500, "descriptions listed in every session")
+
+    def test_read_only_agents_carry_their_role_contract_and_acting_agents_the_rules(self):
+        for name in ("judge", "observer", "devops"):
+            fm, body = frontmatter(PLUGIN / "agents" / (name + ".md"))
+            self.assertNotIn("skills", fm, "%s: no preloaded rules it cannot break" % name)
+            body = " ".join(body.split())
+            self.assertRegex(body, r"never (the user's|their) go", name)
+            self.assertIn("Read, Glob and Grep", body, name)
+        for name in ("judge", "observer"):
+            self.assertIn("secret value", frontmatter(PLUGIN / "agents" / (name + ".md"))[1], name)
+        _, observer = frontmatter(PLUGIN / "agents" / "observer.md")
+        for text in ("outside the current project", "a pull request, never to its", "hook", "gates.md"):
+            self.assertIn(" ".join(text.split()), " ".join(observer.split()), text)
+        _, judge = frontmatter(PLUGIN / "agents" / "judge.md")
+        self.assertIn("gates.md", judge)
+        _, devops = frontmatter(PLUGIN / "agents" / "devops.md")
+        self.assertIn("read policy denies", " ".join(devops.split()))
+        for name, skills in (("executor", ["agent-core:operating-rules"]),
+                             ("concierge", ["agent-core:operating-rules", "agent-core:task-ledger"])):
+            text = (PLUGIN / "agents" / (name + ".md")).read_text(encoding="utf-8")
+            for sk in skills:
+                self.assertIn('- "%s"' % sk, text, name)
+
+    def test_the_concierge_keeps_its_safeguards_while_the_procedure_waits_for_a_changing_task(self):
+        body = " ".join(frontmatter(PLUGIN / "agents" / "concierge.md")[1].split())
+        self.assertIn("`.../references/dispatch.md` (a fast read-only answer needs none of them, a light task only "
+                      "dispatch.md). If they cannot be read, stop", body)
+        for text in ("No change is done without the Judge's `VERDICT: APPROVED`", "never the Builder's report or "
+                     "claims, your summary or an earlier verdict", "cleared by the Observer in SAFETY",
+                     "after `T show-review ID`", "`T verify-go ID --send`", "never turn a REJECTED into an APPROVED",
+                     "recorded word for word", "never resumed or re-run"):
+            self.assertIn(text, body)
+        dispatch = (PLUGIN / "skills" / "task-ledger" / "references" / "dispatch.md").read_text(encoding="utf-8")
+        for heading in ("## 4. Dispatch", "## 5. Evidence and the Judge (clean room)", "## 6. Retries and stopping",
+                        "## 7. Obsolete agents and orchestration checks"):
+            self.assertIn(heading, dispatch)
+
+    def test_fast_start_loads_no_specialized_procedure(self):
+        start = (PLUGIN / "agents" / "concierge.md").read_text(encoding="utf-8") + "".join(
+            (PLUGIN / "skills" / n / "SKILL.md").read_text(encoding="utf-8") for n in ("operating-rules", "task-ledger"))
+        for detail in ("D freeze", "D new", "REQ:", "UC-", "agentcore-op", "I run", "execute_code", "inventory.py",
+                       "ARBITRATION DUE", "Sessions from 0.1", "max_approval_age_hours", "demo-freeze"):
+            self.assertNotIn(detail, start, detail)
+
+    def test_a_decision_the_user_already_made_is_not_asked_again(self):
+        out = " ".join((PLUGIN / "skills" / "reviewing-outbound-content" / "SKILL.md").read_text(
+            encoding="utf-8").split())
+        self.assertIn("is kept as they decided and not flagged again", out)
+        self.assertIn("never replaces the go on the final payload", out)
+        hum = " ".join((PLUGIN / "skills" / "humanizing-outbound-writing" / "SKILL.md").read_text(
+            encoding="utf-8").split())
+        self.assertIn("is not asked about again", hum)
+        self.assertIn("Never ask again what the user already decided", " ".join(
+            (PLUGIN / "agents" / "concierge.md").read_text(encoding="utf-8").split()))
+
+
 class PathResolution(KnowledgeCase):
     """Another spelling, letter case, a trailing dot or a Windows junction never reaches a hidden or outside file
     (0.9.0). Junctions need Windows; symbolic links are tested where this account may create them."""
@@ -4109,6 +4263,177 @@ class ReleaseReadinessDelivery(DeliveryCase):
         self.Dok("show", self.did, "requirements")
         self.assertIn("APPROVED: requirements v2", self.Dok("approve", self.did, "requirements", "--go",
                                                             "yes, these are right", "--sha", sha2[:12]))
+
+
+class LightMode(LedgerTestCase):
+    """1.0.0-rc.2: light mode, one low-risk change done on deterministic checks the Concierge re-runs after the
+    Builder, without a Judge; anything more escalates to standard, which keeps the Judge."""
+
+    ACCEPT = ("hello.txt says hello world", "nothing else changed")
+
+    def light_task(self, *extra, check=True):
+        args = ["--file", "hello.txt"] + (["--check", "cat hello.txt"] if check else [])
+        self.env.task("T1", self.ACCEPT, *(args + list(extra)))
+
+    def check_file(self):
+        return Path(self.env.ledger).parent / "evidence" / "T1" / "check-1.txt"
+
+    def run_light(self, content="hello world", exit_code=0, also=None, check_before=False):
+        e = self.env
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.write("hello.txt", content)
+        for name, text in (also or {}).items():
+            (e.project / name).parent.mkdir(parents=True, exist_ok=True)
+            (e.project / name).write_text(text, encoding="utf-8")
+        e.ok("finish", inv, "--status", "completed")
+        f = self.check_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("%s\nexit=%d\n" % (content, exit_code), encoding="utf-8")
+        if check_before:
+            os.utime(f, (f.stat().st_mtime - 3600,) * 2)
+        e.evidence("T1")
+
+    def test_a_light_change_is_done_on_passing_checks_without_a_judge(self):
+        e = self.env.start("light")
+        self.light_task()
+        self.run_light()
+        e.ok("set", "T1", "done")
+        t = e.show()
+        self.assertEqual(t["status"], "done")
+        self.assertEqual([i["role"] for i in t["invocations"]], ["executor"])
+        self.assertFalse(t.get("judge"))
+        note = t["history"][-1].get("result") or json.dumps(t["history"][-1])
+        self.assertIn("light: 1 registered check(s) re-run by the Concierge after the Builder", note)
+        self.assertIn("no Judge", note)
+        self.assertEqual(t["evidence_records"][-1]["checks"], [[1, 0]])
+
+    def test_light_mode_refuses_work_that_is_not_light(self):
+        e = self.env.start("light")
+        for extra, why in ((["--gate", "outbound"], "has gate outbound"), (["--risky"], "is risky"),
+                           (["--workflow", "backend"], "uses a playbook")):
+            code, out, err = e.T("add-task", "T1", "--title", "x", "--instructions", "x", "--accept", "x",
+                                 "--file", "hello.txt", "--check", "cat hello.txt", *extra)
+            self.assertEqual(code, 2, (extra, out, err))
+            self.assertIn(why, err + out)
+        for args, why in ((["--check", "cat hello.txt"], "names no --file"), (["--file", "hello.txt"], "has no --check")):
+            code, out, err = e.T("add-task", "T1", "--title", "x", "--instructions", "x", "--accept", "x", *args)
+            self.assertEqual(code, 2, (args, out, err))
+            self.assertIn(why, err + out)
+        other = Env()
+        try:
+            other.start("standard")
+            other.task("T1", self.ACCEPT, "--risky")
+            code, out, err = other.T("mode", "light", "--reason", "x")
+            self.assertEqual(code, 2)
+            self.assertIn("is risky", err + out)
+        finally:
+            other.close()
+
+    def test_a_failing_check_escalates_to_standard_and_the_judge(self):
+        e = self.env.start("light")
+        self.light_task()
+        self.run_light(exit_code=1)
+        code, out, err = e.T("set", "T1", "done")
+        self.assertNotEqual(code, 0)
+        self.assertIn("mode standard", err + out)
+        code, out, err = e.T("invoke", "T1", "--role", "judge")
+        self.assertEqual(code, 2)
+        self.assertIn("light mode runs one Builder", err + out)
+        e.ok("mode", "standard", "--reason", "check 1 failed")
+        e.invoke("T1", "judge")
+        self.assertEqual(json.loads(e.ok("budget"))["mode"], "standard")
+
+    def test_light_refuses_changes_outside_its_paths_late_edits_and_early_check_output(self):
+        e = self.env.start("light")
+        self.light_task()
+        self.run_light(also={"other.txt": "x"})
+        code, out, err = e.T("set", "T1", "done")
+        self.assertIn("outside the task's paths (other.txt)", err + out)
+        for case in ("late edit", "early output"):
+            f = Env()
+            try:
+                self.env, keep = f, self.env
+                f.start("light")
+                self.light_task()
+                self.run_light(check_before=(case == "early output"))
+                if case == "late edit":
+                    f.write("hello.txt", "hello world, edited after the evidence")
+                code, out, err = f.T("set", "T1", "done")
+                self.assertNotEqual(code, 0, case)
+                self.assertIn("changed after the evidence" if case == "late edit" else "before the Builder finished",
+                              err + out)
+            finally:
+                self.env = keep
+                f.close()
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_untracked_python_bytecode_is_not_a_scope_change(self):
+        e = self.env
+        git = ["git", "-C", str(e.project), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "init", "-q", str(e.project)], check=True)
+        e.write("hello.txt", "hello")
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "start"], check=True)
+        e.start("light")
+        self.light_task()
+        self.run_light(also={"__pycache__/hello.cpython-312.pyc": "bytecode"})
+        e.ok("set", "T1", "done")
+
+
+class CommandReference(unittest.TestCase):
+    """1.0.0-rc.2: the commands and flags the instructions name exist (a live session used `--intent U0`, which the
+    ledger refused, and ran `--help` to find flags)."""
+
+    _help = {}
+
+    def help(self, words):
+        key = tuple(words)
+        if key not in self._help:
+            r = subprocess.run([sys.executable, "-I", "-B", str(TASKS)] + list(words) + ["--help"],
+                               capture_output=True, timeout=60)
+            self._help[key] = (r.returncode, r.stdout.decode("utf-8", "replace"))
+        return self._help[key]
+
+    def spans(self, text, prefix):
+        for span in re.findall(r"`%s ([a-z][^`]*)`" % prefix, text):
+            words = span.split()
+            cmd = words[:2] if words[0] == "intent" and len(words) > 1 else words[:1]
+            yield cmd, set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", span))
+
+    def test_every_ledger_command_and_flag_in_the_instructions_exists(self):
+        skill = PLUGIN / "skills" / "task-ledger"
+        files = [PLUGIN / "agents" / "concierge.md", PLUGIN / "agents" / "executor.md", skill / "SKILL.md",
+                 skill / "references" / "dispatch.md", skill / "references" / "quality.md",
+                 skill / "references" / "gates.md"]
+        seen = 0
+        for f in files:
+            text = f.read_text(encoding="utf-8").replace("\\|", "|")
+            rows = re.findall(r"^\| `([a-z][^|]*?)` [^|]*\|", text, re.M) if f.name == "SKILL.md" else []
+            for cmd, flags in list(self.spans(text, "T")) + list(self.spans(text, "L")) + [
+                    (r.split()[:2] if r.startswith("intent") else r.split()[:1],
+                     set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", r))) for r in rows]:
+                code, out = self.help(cmd)
+                self.assertEqual(code, 0, "%s: `%s` is not a ledger command" % (f.name, " ".join(cmd)))
+                for flag in flags - {"--help"}:
+                    self.assertIn(flag, out, "%s: `%s` has no %s" % (f.name, " ".join(cmd), flag))
+                seen += 1
+        self.assertGreater(seen, 40)
+        self.assertIn("light", self.help(["mode"])[1])
+
+    def test_u0_names_the_original_request(self):
+        e = Env()
+        try:
+            e.start("standard")
+            e.task("T1", ("hello.txt says hello world",), "--intent", "U0")
+            self.assertEqual(e.show()["intent"], ["U0"])
+            code, out, err = e.T("add-task", "T2", "--title", "x", "--instructions", "x", "--accept", "x",
+                                 "--intent", "U7")
+            self.assertEqual(code, 1)
+            self.assertIn("no intent record U7", err + out)
+        finally:
+            e.close()
+
 
 if __name__ == "__main__":
     unittest.main()

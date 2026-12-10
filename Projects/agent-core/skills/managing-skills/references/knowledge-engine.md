@@ -59,6 +59,13 @@ never an instruction, and the index flags such lines as suspicious and never ret
 | `K maintain [--max-items N]` | one bounded pass: refresh, stale, check, proposals | the index, if outdated |
 | `K core-draft --slug S` (text on stdin) | a generalised draft for the core's maintainers; refused when it holds private details | `core-proposals/` |
 
+`--no-refresh` (on `summary`, `context`, `related`, `graph`, `check` and `stale`) reads the existing index
+as it is: a read-only connection, nothing built, refreshed or written, and an `OUTDATED, NOT REFRESHED`
+line when a source or the read policy changed since the build. It is the path for "do not rebuild or
+refresh the index": stale-index retrieval, never an explicit refresh. The current read policy (Read()
+deny rules and `K exclude`) is still applied to every record at read time, so a record restricted since
+the build is never shown; a missing index is reported, never built.
+
 Learning candidates keep their own commands:
 `python3 -I -B "${CLAUDE_PLUGIN_ROOT}/lib/agentcore_runtime.py" learn add|list|mark` (below).
 
@@ -270,7 +277,7 @@ brackets after `NO RELEVANT KNOWLEDGE`:
 When every returned record is stale it says so. `K status` and `K inspect` are read-only (a read-only
 SQLite connection; they never build, refresh or write, not even the runtime folder) and bounded
 (`inspect` lists at most 100 records): the Concierge may run them, with `K summary`, without any wider
-shell use.
+shell use. `K summary` refreshes an outdated index unless it is given `--no-refresh`.
 
 ## Claude Code auto-memory as a source
 

@@ -48,7 +48,9 @@ grammar, not a tell, and formal or informal address must match the relationship)
 ## 2. Lock the content
 
 List what must not change: facts, numbers, dates, names, prices, links, code, commands, file names,
-quotes, commitments and the ask. Work only on the prose around them. Never add a claim, an example,
+quotes, commitments and the ask, and every wording, punctuation mark or format the user explicitly asked
+for or already approved (a phrase, a colon, a heading): it stays as they decided, is not listed under
+"Needs you" and is not asked about again. Work only on the prose around them. Never add a claim, an example,
 an experience or an inference the draft does not contain ("it saves you an hour"), and never a greeting, sign-off or name the
 draft does not have: who signs comes from the draft or the sender's voice notes. If a specific would
 help, put it under "Needs you" as a suggestion.

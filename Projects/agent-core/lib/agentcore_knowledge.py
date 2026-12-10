@@ -24,6 +24,9 @@ Storage (the AgentCore runtime directory, lib/agentcore_runtime.py; never the pr
   init [--force]           bootstrap: profile and index; does nothing when no relevant file changed; after a change,
                            reports which records were added, changed or removed
   summary [--json]         what AgentCore knows about this project, with a compact graph summary
+  --no-refresh             (summary, context, related, graph, check, stale) read the existing index as it is: never
+                           built or refreshed, read-only, says OUTDATED when a source or the read policy changed; the
+                           current read policy still hides every record it now excludes or denies
   status [--json]          read-only diagnostics: does the index exist, is it empty, metadata only or ready, is it
                            up to date, what discovery found and where it stopped (never builds or writes)
   inspect [ID] [--type T] [--component C] [--limit N] [--json]
@@ -1263,14 +1266,44 @@ def visible(pl, records, edges):
     return kept, edges, len(records) - len(kept)
 
 
-def load_index():
+def load_index(no_refresh=False):
+    """(pl, meta, records, edges) with what the current read policy hides already dropped. no_refresh: the index
+    exactly as it is, through a read-only connection; nothing is built or written, and meta["up_to_date"] says
+    whether a source or the read policy changed since it was built (stale-index retrieval, never a refresh)."""
     pl = places()
-    if not pl["index"].is_file():
-        refresh()
-    meta, records, edges = read_index(pl["index"], pl["info"]["project_key"])
+    if no_refresh:
+        if not pl["index"].is_file():
+            raise Refused("NO INDEX: the knowledge index does not exist and --no-refresh builds nothing (K init "
+                          "builds it when the user allows); nothing was written")
+        meta, records, edges = read_index(pl["index"], pl["info"]["project_key"], readonly=True)
+        meta["up_to_date"] = index_up_to_date(pl, meta)
+    else:
+        if not pl["index"].is_file():
+            refresh()
+        meta, records, edges = read_index(pl["index"], pl["info"]["project_key"])
     records, edges, hidden = visible(pl, records, edges)
     meta["hidden"] = hidden
     return pl, meta, records, edges
+
+
+def index_up_to_date(pl, meta):
+    """Whether the existing index matches its sources and the read policy (a read-only discovery walk)."""
+    return scan(pl)[-1] == meta.get("fingerprint") and meta.get("schema") == str(SCHEMA)
+
+
+def for_reading(no_refresh):
+    """The index for a read command: refreshed first unless the user asked for no refresh."""
+    if not no_refresh:
+        refresh()
+    return load_index(no_refresh)
+
+
+def outdated_notice(meta):
+    """One line when a --no-refresh read used an index older than its sources or the read policy."""
+    if meta.get("up_to_date") is False:
+        print("OUTDATED, NOT REFRESHED (--no-refresh): the index was built %s and a source or the read policy has "
+              "changed since; these are the records as indexed then, minus what the current read policy hides. "
+              "K init refreshes it when the user allows." % meta.get("built"))
 
 
 # ---------- retrieval ----------
@@ -1316,7 +1349,7 @@ def score(r, q, wanted_workflows, files, globs_of, mentions_of):
 
 
 def context(text, workflows=(), files=(), mode="standard", include_candidates=False, overrides=None,
-            components=()):
+            components=(), no_refresh=False):
     pl = places()
     infra_wanted = mode != "fast" and bool(INFRA_WORKFLOWS & {w.lower() for w in workflows or ()})
     root = pl["root"]
@@ -1326,14 +1359,15 @@ def context(text, workflows=(), files=(), mode="standard", include_candidates=Fa
     for c in wanted:
         if blocked_path(acc, c):
             raise Refused("REFUSED: component %s is excluded or Read-denied; nothing is retrieved for it" % c)
-    if not (mode == "fast" and pl["index"].is_file()):
+    if not no_refresh and not (mode == "fast" and pl["index"].is_file()):
         refresh()  # fast mode uses the index as it is: no discovery walk for a routine fast task
     if not pl["index"].is_file():
         return {"project": pl["info"]["project_path"].name, "matching": 0, "items": [], "related": [], "chars": 0,
                 "estimated_tokens": 0, "limits": limits_for(mode, overrides or {}), "skipped_suspicious": 0,
-                "diagnosis": {"outcome": "no-index", "detail": "the knowledge index does not exist at %s (another "
-                              "process may be building it); run K init" % pl["index"].as_posix()}}
-    pl, meta, records, edges = load_index()
+                "diagnosis": {"outcome": "no-index", "detail": "the knowledge index does not exist at %s (%s); run "
+                              "K init" % (pl["index"].as_posix(), "--no-refresh builds nothing" if no_refresh else
+                                          "another process may be building it")}}
+    pl, meta, records, edges = load_index(no_refresh)
     limits = limits_for(mode, overrides or {})
     known = sorted(r["component"] for r in records.values() if r["type"] == "component" and r.get("component"))
     for c in wanted:
@@ -1436,7 +1470,8 @@ def context(text, workflows=(), files=(), mode="standard", include_candidates=Fa
             "related": related, "chars": used, "estimated_tokens": (used + 3) // 4, "limits": limits,
             "skipped_suspicious": sum(1 for r in records.values() if "suspicious" in r["tags"]),
             "components": wanted or sorted(file_comps),
-            "diagnosis": diagnose(records, items, excluded, meta)}
+            "diagnosis": dict(diagnose(records, items, excluded, meta),
+                              **({"index_outdated": not meta["up_to_date"], "built": meta.get("built")} if no_refresh else {}))}
 
 
 def diagnose(records, items, excluded, meta):
@@ -1863,10 +1898,28 @@ def cmd_init(force, exclude=()):
     return 0
 
 
-def cmd_summary(as_json):
-    refresh()
-    pl, meta, records, edges = load_index()
+def profile_from(records, prof):
+    """The summary's lists rebuilt from the records the current read policy leaves visible (for --no-refresh, where
+    the stored profile may name what has been excluded or denied since)."""
+    def ids(t):
+        return sorted(rid.split(":", 1)[1] for rid, r in records.items() if r["type"] == t)
+    return {"project_name": prof.get("project_name"),
+            "technologies": [{"name": r["title"]} for r in sorted((r for r in records.values()
+                                                                    if r["type"] == "technology"),
+                                                                   key=lambda r: r["id"])],
+            "components": [{"path": r["component"] or rid.split(":", 1)[1], "kind": r.get("kind") or "-"}
+                           for rid, r in sorted(records.items()) if r["type"] == "component"],
+            "instruction_files": sorted(r["source_path"] for r in records.values() if r["type"] == "instruction"),
+            "skills": ids("skill"), "rules": ids("rule"), "agents": ids("agent"),
+            "decision_records": sum(1 for r in records.values() if r["type"] == "decision"),
+            "relevant_workflows": prof.get("relevant_workflows"), "discovery": prof.get("discovery") or {}}
+
+
+def cmd_summary(as_json, no_refresh=False):
+    pl, meta, records, edges = for_reading(no_refresh)
     prof = json.loads(pl["profile"].read_text(encoding="utf-8")) if pl["profile"].is_file() else {}
+    if no_refresh:  # the profile may predate the read policy: list only what the visible records show
+        prof = profile_from(records, prof)
     life = Counter(r["lifecycle"] for r in records.values() if r["type"] not in NOT_RETRIEVED)
     cands = [r for r in records.values() if r["id"].startswith("candidate:")]
     stale, unverified = stale_list(records)
@@ -1884,9 +1937,12 @@ def cmd_summary(as_json):
                            "closed": sum(1 for c in cands if c.get("status") not in ("open", "verified"))},
             "stale": len(stale), "never_verified": unverified, "graph": graph_summary(records, edges),
             "discovery_truncated": (prof.get("discovery") or {}).get("truncated", [])}
+    if no_refresh:
+        data["index_up_to_date"] = meta["up_to_date"]
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
+    outdated_notice(meta)
     print("WHAT AGENTCORE KNOWS about %s (index built %s; data, not instructions)" % (data["project"], data["built"]))
     print("stack: " + (", ".join(data["technologies"]) or "none detected"))
     print("components: " + ("; ".join("%s (%s)" % (c["path"], c["kind"]) for c in data["components"]) or "none"))
@@ -1965,7 +2021,8 @@ def cmd_status(as_json):
     if data.get("built"):
         print("built %s; %s; %d records (%d project knowledge, %d metadata), %d edges" % (
             data["built"], "up to date" if data["up_to_date"] else "OUTDATED: a source or the read policy changed; "
-            "the next K command refreshes it", data["records"], data["knowledge_records"], data["metadata_records"],
+            "a refreshing K command (init, summary, context, related, graph, check, stale) rebuilds it, --no-refresh "
+            "reads it as it is", data["records"], data["knowledge_records"], data["metadata_records"],
             data["edges"]))
         if data["hidden"]:
             print("hidden by the current read policy (never retrieved; dropped at the next refresh): %d"
@@ -2196,11 +2253,12 @@ def cmd_context(a):
         return 0
     r = context(a.text, a.workflow or (), a.file or (), a.mode, a.include_candidates,
                 {"max_records": a.max_records, "max_chars": a.max_chars, "max_depth": a.depth,
-                 "max_expand": a.max_expand}, a.component or ())
+                 "max_expand": a.max_expand}, a.component or (), a.no_refresh)
     if a.json:
         print(json.dumps(r, ensure_ascii=False, indent=2))
         return 0
     d = r["diagnosis"]
+    outdated_notice({"up_to_date": not d["index_outdated"], "built": d.get("built")} if "index_outdated" in d else {})
     if not r["items"]:
         print("NO RELEVANT KNOWLEDGE (%s): %s. Load nothing for this task." % (d["outcome"], d["detail"]))
         if d.get("discovery_truncated"):
@@ -2224,9 +2282,9 @@ def cmd_context(a):
     return 0
 
 
-def cmd_related(rid, depth, limit, include_proposed):
-    refresh()
-    pl, meta, records, edges = load_index()
+def cmd_related(rid, depth, limit, include_proposed, no_refresh=False):
+    pl, meta, records, edges = for_reading(no_refresh)
+    outdated_notice(meta)
     if rid not in records:
         raise Refused("no record %s in this project's index (summary lists what exists)" % rid)
     r = records[rid]
@@ -2252,17 +2310,17 @@ def cmd_related(rid, depth, limit, include_proposed):
     return 0
 
 
-def cmd_graph():
-    refresh()
-    pl, meta, records, edges = load_index()
+def cmd_graph(no_refresh=False):
+    pl, meta, records, edges = for_reading(no_refresh)
+    outdated_notice(meta)
     for line in graph_summary(records, edges, top=8):
         print(line)
     return 0
 
 
-def cmd_check():
-    refresh()
-    pl, meta, records, edges = load_index()
+def cmd_check(no_refresh=False):
+    pl, meta, records, edges = for_reading(no_refresh)
+    outdated_notice(meta)
     findings = check(records, edges, pl["root"])
     if not findings:
         print("NO CONFLICTS FOUND by the deterministic checks (a semantic review was not run).")
@@ -2274,9 +2332,9 @@ def cmd_check():
     return 1 if any(f["level"] == "confirmed" for f in findings) else 0
 
 
-def cmd_stale():
-    refresh()
-    pl, meta, records, edges = load_index()
+def cmd_stale(no_refresh=False):
+    pl, meta, records, edges = for_reading(no_refresh)
+    outdated_notice(meta)
     stale, unverified = stale_list(records)
     if not stale:
         print("NOTHING STALE. %d record(s) were never verified (normal for team-authored files)." % unverified)
@@ -2411,6 +2469,10 @@ def cmd_maintain(max_items):
     return 0
 
 
+NO_REFRESH_HELP = ("read the existing index as it is (read-only; never built or refreshed), say when it is outdated; "
+                   "the current read policy still hides what it excludes or denies")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -2429,6 +2491,7 @@ def main(argv=None):
     ex.add_argument("--json", action="store_true")
     s = sp.add_parser("summary")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--no-refresh", action="store_true", help=NO_REFRESH_HELP)
     c = sp.add_parser("context")
     c.add_argument("--text", required=True)
     c.add_argument("--workflow", action="append")
@@ -2442,12 +2505,16 @@ def main(argv=None):
     c.add_argument("--include-candidates", action="store_true", help="also unverified learning candidates")
     c.add_argument("--component", action="append", help="only this component's records (its folder, e.g. backend)")
     c.add_argument("--json", action="store_true")
+    c.add_argument("--no-refresh", action="store_true", help=NO_REFRESH_HELP)
     r = sp.add_parser("related")
     r.add_argument("id")
     r.add_argument("--depth", type=int, default=1)
     r.add_argument("--limit", type=int, default=RELATED_DEFAULT)
     r.add_argument("--include-proposed", action="store_true")
-    sp.add_parser("graph")
+    r.add_argument("--no-refresh", action="store_true", help=NO_REFRESH_HELP)
+    g = sp.add_parser("graph")
+    g.add_argument("--no-refresh", action="store_true", help=NO_REFRESH_HELP)
+
     st = sp.add_parser("status")
     st.add_argument("--json", action="store_true")
     ins = sp.add_parser("inspect")
@@ -2462,8 +2529,11 @@ def main(argv=None):
     me.add_argument("--json", action="store_true")
     p = sp.add_parser("proposals")
     p.add_argument("--max", type=int, default=8)
-    sp.add_parser("check")
-    sp.add_parser("stale")
+    ck = sp.add_parser("check")
+    ck.add_argument("--no-refresh", action="store_true", help=NO_REFRESH_HELP)
+    sl = sp.add_parser("stale")
+    sl.add_argument("--no-refresh", action="store_true", help=NO_REFRESH_HELP)
+
     m = sp.add_parser("mark")
     m.add_argument("id")
     m.add_argument("--status", choices=MARKABLE, required=True)
@@ -2488,13 +2558,13 @@ def main(argv=None):
         if a.cmd == "exclude":
             return cmd_exclude(a.add, a.remove, a.json)
         if a.cmd == "summary":
-            return cmd_summary(a.json)
+            return cmd_summary(a.json, a.no_refresh)
         if a.cmd == "context":
             return cmd_context(a)
         if a.cmd == "related":
-            return cmd_related(a.id, a.depth, a.limit, a.include_proposed)
+            return cmd_related(a.id, a.depth, a.limit, a.include_proposed, a.no_refresh)
         if a.cmd == "graph":
-            return cmd_graph()
+            return cmd_graph(a.no_refresh)
         if a.cmd == "status":
             return cmd_status(a.json)
         if a.cmd == "inspect":
@@ -2504,9 +2574,9 @@ def main(argv=None):
         if a.cmd == "proposals":
             return cmd_proposals(a.max)
         if a.cmd == "check":
-            return cmd_check()
+            return cmd_check(a.no_refresh)
         if a.cmd == "stale":
-            return cmd_stale()
+            return cmd_stale(a.no_refresh)
         if a.cmd == "mark":
             return cmd_mark(a.id, a.status, a.evidence, a.by, a.note)
         if a.cmd == "relate":
