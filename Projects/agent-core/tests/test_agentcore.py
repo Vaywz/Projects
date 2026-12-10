@@ -31,6 +31,36 @@ PENPOT_BUILDER_TOOLS = {"mcp__penpot__high_level_overview", "mcp__penpot__penpot
 GOAL = "Fix the greeting in hello.txt so that it says hello world"
 
 
+def find_marketplace(plugin_dir):
+    """The marketplace manifest that publishes this plugin folder, in either supported layout:
+    the standalone development folder (its own .claude-plugin/marketplace.json, source "./"), or the plugin inside
+    the public marketplace repository (the repository's .claude-plugin/marketplace.json, source "./<path to it>").
+    Returns (layout, manifest path, manifest, entry); raises AssertionError when no manifest publishes the folder."""
+    plugin_dir = Path(plugin_dir).resolve()
+    own = plugin_dir / ".claude-plugin" / "marketplace.json"
+    candidates = [("development", own)] if own.is_file() else []
+    candidates += [("marketplace-repository", d / ".claude-plugin" / "marketplace.json") for d in plugin_dir.parents
+                   if (d / ".claude-plugin" / "marketplace.json").is_file()]
+    for layout, path in candidates:
+        market = json.loads(path.read_text(encoding="utf-8"))
+        for entry in market.get("plugins") or []:
+            src = entry.get("source")
+            if entry.get("name") == "agent-core" and isinstance(src, str) and src.startswith("./") \
+                    and (path.parents[1] / src).resolve() == plugin_dir:
+                return layout, path, market, entry
+    raise AssertionError("no marketplace.json publishes %s: neither %s nor one in a parent folder lists agent-core "
+                         "with a source resolving to it" % (plugin_dir, own))
+
+
+def check_marketplace(test, market, entry, version):
+    """The manifest structure both layouts share, and the version agreement."""
+    test.assertEqual(market.get("name"), "agent-core")
+    test.assertIsInstance(market.get("owner", {}).get("name"), str)
+    test.assertEqual([p["name"] for p in market["plugins"]].count("agent-core"), 1)
+    test.assertEqual(entry["version"], version)
+    test.assertTrue(isinstance(entry.get("description"), str) and entry["description"].strip())
+
+
 class Env:
     """A temporary project folder (no git) and runtime directory, and the ledger commands run against them."""
 
@@ -1721,10 +1751,9 @@ class Definitions(unittest.TestCase):
 
     def test_versions_agree(self):
         plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        market = json.loads((PLUGIN / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin["name"], "agent-core")
-        entry = [p for p in market["plugins"] if p["name"] == "agent-core"][0]
-        self.assertEqual(entry["version"], plugin["version"])
+        _, _, market, entry = find_marketplace(PLUGIN)
+        check_marketplace(self, market, entry, plugin["version"])
         changelog = (PLUGIN / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertEqual(re.search(r"^## (\S+)", changelog, re.M).group(1), plugin["version"])
         self.assertIn("version %s" % plugin["version"], (PLUGIN / "README.md").read_text(encoding="utf-8"))
@@ -2368,16 +2397,18 @@ class Migration(LedgerTestCase):
     def test_manifests_and_layout_agree(self):
         plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(set(plugin), {"name", "version", "description", "author", "keywords"})
-        self.assertEqual(plugin["version"], "0.8.0")
-        market = json.loads((PLUGIN / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
-        self.assertEqual([(p["name"], p["source"]) for p in market["plugins"]], [("agent-core", "./")])
+        self.assertEqual(plugin["version"], "0.9.0")
+        layout, _, market, entry = find_marketplace(PLUGIN)
+        if layout == "development":  # the dev-only manifest publishes just this folder
+            self.assertEqual([(p["name"], p["source"]) for p in market["plugins"]], [("agent-core", "./")])
+        check_marketplace(self, market, entry, plugin["version"])
         self.assertEqual(sorted(p.stem for p in (PLUGIN / "agents").glob("*.md")),
                          ["concierge", "devops", "executor", "judge", "observer"], "0.8.0 adds only devops")
         self.assertEqual(len(list((PLUGIN / "skills" / "specialized-workflows" / "references" / "workflows")
                                   .glob("*.md"))), 14, "the thirteen playbooks of 0.7.0 and crypto-readiness")
         self.assertEqual(len(list((PLUGIN / "skills" / "specialized-workflows" / "references" / "stacks")
                                   .glob("*.md"))), 11)
-        for adr in ("0012", "0013", "0014", "0015"):
+        for adr in ("0012", "0013", "0014", "0015", "0016"):
             self.assertTrue(list((PLUGIN / "docs" / "decisions").glob(adr + "-*.md")), adr)
 
 
@@ -3576,6 +3607,508 @@ class InfraFastAndMigration(InfraCase):
         skill = (PLUGIN / "skills" / "specialized-workflows" / "SKILL.md").read_text(encoding="utf-8")
         self.assertNotIn("I approve", skill)
         self.assertTrue(list((PLUGIN / "docs" / "decisions").glob("0015-*.md")))
+
+
+# ---------- 0.9.0 stabilization ----------
+
+sys.path.insert(0, str(PLUGIN / "lib"))
+import agentcore_runtime as RT  # noqa: E402  (the plugin's own module, for the lock and atomic-write checks)
+
+HOLD_LOCK = r"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import agentcore_runtime as rt
+lock = rt.FileLock(sys.argv[2], wait=5).__enter__()
+print("held", flush=True)
+if sys.argv[3] == "crash":
+    import os
+    os._exit(9)          # dies holding the lock: no release, the lock file stays
+time.sleep(float(sys.argv[3]))
+lock.__exit__(None, None, None)
+"""
+
+
+class Locks(unittest.TestCase):
+    """rt.FileLock, used by the ledger, deliveries, the infrastructure registry and the knowledge build."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="agentcore-lock-"))
+        self.path = self.dir / "state.lock"
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def holder(self, how):
+        p = subprocess.Popen([sys.executable, "-I", "-B", "-c", HOLD_LOCK, str(PLUGIN / "lib"), str(self.path), how],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline().strip(), b"held")
+        return p
+
+    def test_an_active_writer_keeps_the_lock_however_old_it_looks(self):
+        a = RT.FileLock(self.path).__enter__()
+        old = os.path.getmtime(self.path) - 3600  # 0.8.0 broke any lock older than 120 seconds
+        os.utime(self.path, (old, old))
+        with self.assertRaises(RT.LockTimeout) as cm:
+            RT.FileLock(self.path, wait=0.3).__enter__()
+        self.assertIn("pid and start %d" % os.getpid(), str(cm.exception))
+        self.assertIsInstance(cm.exception, TimeoutError)
+        a.__exit__(None, None, None)
+        self.assertFalse(self.path.exists(), "released and removed")
+        with RT.FileLock(self.path, wait=0.3):
+            pass
+
+    def test_another_process_holding_it_excludes_and_release_hands_it_over(self):
+        p = self.holder("1.5")
+        try:
+            with self.assertRaises(RT.LockTimeout):
+                RT.FileLock(self.path, wait=0.2).__enter__()
+            with RT.FileLock(self.path, wait=10):  # waits for the holder, then holds it alone
+                self.assertTrue(self.path.exists())
+        finally:
+            p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0)
+
+    def test_a_crashed_holder_releases_without_a_timeout(self):
+        p = self.holder("crash")
+        p.communicate(timeout=30)
+        self.assertTrue(self.path.exists(), "the crashed holder left its lock file")
+        with RT.FileLock(self.path, wait=1.0):
+            pass
+
+    def test_a_running_0_8_0_writer_is_respected_and_its_abandoned_lock_reused(self):
+        self.path.write_text("4242\n", encoding="utf-8")  # what a running 0.8.0 writer leaves while it writes
+        with self.assertRaises(RT.LockTimeout) as cm:
+            RT.FileLock(self.path, wait=0.3).__enter__()
+        self.assertIn("earlier AgentCore version (0.8.0)", str(cm.exception))
+        self.assertTrue(self.path.exists(), "the 0.8.0 lock is left in place")
+        old = os.path.getmtime(self.path) - 121  # 0.8.0's own rule: older than 120 seconds is abandoned
+        os.utime(self.path, (old, old))
+        with RT.FileLock(self.path, wait=0.5):
+            self.assertTrue(self.path.read_text(encoding="utf-8").startswith(RT.NOTE))
+        self.assertFalse(self.path.exists())
+
+    def test_a_0_8_0_writer_waits_for_a_0_9_0_holder(self):
+        with RT.FileLock(self.path):  # 0.8.0 takes a lock only by creating the file exclusively
+            with self.assertRaises(FileExistsError):
+                os.close(os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+
+    def test_every_writer_uses_the_shared_lock(self):
+        for f in (TASKS, PLUGIN / "lib" / "agentcore_delivery.py", PLUGIN / "lib" / "agentcore_infra.py", KNOWLEDGE):
+            text = f.read_text(encoding="utf-8")
+            self.assertNotIn("O_EXCL", text, f.name)
+            self.assertNotIn("getmtime(self.path)", text, f.name)
+            self.assertRegex(text, r"class \w*Lock\(rt\.FileLock\)", f.name)
+
+    def test_atomic_write_replaces_whole_and_leaves_no_temporary_file(self):
+        target = self.dir / "ledger.jsonl"
+        RT.atomic_write(target, "one\n")
+        RT.atomic_write(target, "two\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "two\n")
+
+        with self.assertRaises(TypeError):
+            RT.atomic_write(target, 42)  # fails while writing: the old content stays, the temporary file goes
+        self.assertEqual(target.read_text(encoding="utf-8"), "two\n")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["ledger.jsonl"])
+
+
+class ManifestLayouts(unittest.TestCase):
+    """The manifest checks apply in the development folder and inside the public marketplace repository."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="agentcore-layout-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def manifest(self, folder, source, version="9.9.9"):
+        (folder / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        (folder / ".claude-plugin" / "marketplace.json").write_text(json.dumps({
+            "name": "agent-core", "owner": {"name": "X"},
+            "plugins": [{"name": "agent-core", "source": source, "version": version, "description": "d"}]}),
+            encoding="utf-8")
+
+    def test_development_folder(self):
+        plugin = self.dir / "plugin"
+        self.manifest(plugin, "./")
+        layout, path, market, entry = find_marketplace(plugin)
+        self.assertEqual((layout, entry["version"]), ("development", "9.9.9"))
+        check_marketplace(self, market, entry, "9.9.9")
+
+    def test_plugin_inside_the_marketplace_repository(self):
+        plugin = self.dir / "repo" / "Projects" / "agent-core"
+        plugin.mkdir(parents=True)
+        self.manifest(self.dir / "repo", "./Projects/agent-core", "1.2.3")
+        layout, path, market, entry = find_marketplace(plugin)
+        self.assertEqual((layout, path.parents[1].name), ("marketplace-repository", "repo"))
+        check_marketplace(self, market, entry, "1.2.3")
+        with self.assertRaises(AssertionError):
+            check_marketplace(self, market, entry, "1.2.4")  # a version disagreement still fails
+
+    def test_no_manifest_publishing_the_folder_fails_rather_than_skips(self):
+        plugin = self.dir / "repo" / "plugins" / "agent-core"
+        plugin.mkdir(parents=True)
+        self.manifest(self.dir / "repo", "./elsewhere/agent-core")
+        with self.assertRaises(AssertionError):
+            find_marketplace(plugin)
+
+
+class KnowledgePolicyAfterIndexing(KnowledgeCase):
+    """Content indexed while allowed is never returned once its source is excluded or Read-denied (0.9.0)."""
+
+    def deny(self, *rules):
+        self.md(".claude/settings.json", json.dumps({"permissions": {"deny": list(rules)}}))
+
+    def test_technology_detected_from_a_now_hidden_file_is_hidden_without_a_rebuild(self):
+        self.md("composer.json", json.dumps({"require": {"laravel/framework": "^11.0", "filament/filament": "^3"}}))
+        self.Kok("init")
+        self.assertIn("composer.json: filament/filament", self.Kok("inspect", "technology:filament"))
+        self.deny("Read(./composer.json)")
+        code, out, err = self.K("inspect", "technology:filament")  # inspect does not refresh: read-time filter
+        self.assertNotIn("filament/filament", out + err)
+        self.assertNotIn("technology:filament", self.Kok("inspect", "--type", "technology"))
+
+    def test_relate_never_brings_back_a_hidden_record(self):
+        self.md("docs/decisions/0001-hidden.md", "# Hidden decision\n\nRelcanary decision text.\n")
+        self.md(".claude/skills/orders/SKILL.md", "---\nname: orders\ndescription: Orders.\n---\nBody.\n")
+        self.Kok("init")
+        recs, _ = self.rows()
+        dec = [r for r in recs if r.startswith("decision:")][0]
+        self.Kok("relate", dec, "relates_to", "skill:orders", "--evidence", "Relcanary evidence", "--verified")
+        self.deny("Read(./docs/**)")
+        self.Kok("rebuild")
+        self.assertNotIn(dec, self.Kok("inspect", "--limit", "100"))
+        self.assertNotIn(dec, self.Kok("related", "skill:orders"))
+        recs, edges = self.rows()
+        self.assertNotIn(dec, recs, "no stub for a record that comes from a file")
+        self.assertFalse([e for e in edges if dec in e])
+        self.assertNotIn(b"Relcanary", Path(self.where()["knowledge_index"]).read_bytes())
+
+    def test_the_change_report_never_names_a_hidden_record(self):
+        self.md("docs/decisions/0002-acquire-zebracorp.md", "# Acquire Zebracorp\n\nText.\n")
+        self.md("README.md", "# App\n")
+        self.Kok("init")
+        self.deny("Read(./docs/**)")
+        out = self.Kok("init")
+        self.assertNotIn("zebracorp", out.lower())
+        self.assertRegex(out, r"removed|-|changes")
+        idx = Path(self.where()["knowledge_index"]).read_bytes()
+        self.assertNotIn(b"zebracorp", idx.lower())
+
+    def test_memory_dir_inside_the_project_follows_the_read_policy(self):
+        self.md("secret/notes.md", "---\nname: n\ndescription: Memcanary fact\ntype: project\n---\nMemcanary\n")
+        self.md("notes/ok.md", "---\nname: ok\ndescription: Allowed fact\ntype: project\n---\nAllowed\n")
+        self.deny("Read(./secret/**)")
+        code, out, err = self.K("memory", "--dir", "secret", "--json")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("Memcanary", out + err)
+        self.assertIn("REFUSED", out + err)
+        self.assertIn("Allowed fact", self.Kok("memory", "--dir", "notes", "--json"))
+
+    def test_candidates_about_a_hidden_path_are_not_listed(self):
+        self.Kok("init")
+        self.R("learn", "add", "--kind", "decision", "--text", "Candcanary rollout plan", "--scope", "secret/plan.md")
+        self.R("learn", "add", "--kind", "decision", "--text", "Visible rollout plan", "--scope", "src/app.py")
+        self.deny("Read(./secret/**)")
+        code, out, err = self.R("learn", "list")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Candcanary", out)
+        self.assertIn("Visible rollout plan", out)
+        self.assertIn("1 candidate(s) not shown", err)
+        ctx = self.Kok("context", "--text", "rollout plan", "--include-candidates", "--mode", "fast", "--json")
+        self.assertNotIn("Candcanary", ctx)
+
+
+class PathResolution(KnowledgeCase):
+    """Another spelling, letter case, a trailing dot or a Windows junction never reaches a hidden or outside file
+    (0.9.0). Junctions need Windows; symbolic links are tested where this account may create them."""
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(WORKFLOWS.parent))
+        import workflows as wf  # noqa: F401
+        self.wf = wf
+        self.md(".claude/settings.json", json.dumps({"permissions": {"deny": ["Read(./secrets/**)",
+                                                                              "Read(./config/prod.env)"]}}))
+        self.md("secrets/key.txt", "SECRET-KEY-CANARY\n")
+        self.md("config/prod.env", "PROD-CANARY\n")
+        self.md("docs/readme.md", "# Docs\n")
+        self.outside = self.env.root / "outside"
+        self.outside.mkdir()
+        (self.outside / "outside.txt").write_text("OUTSIDE-CANARY\n", encoding="utf-8")
+        self.links = self.link(self.env.project / "docs" / "jsec", self.env.project / "secrets") and \
+            self.link(self.env.project / "docs" / "jout", self.outside)
+
+    def tearDown(self):
+        sys.path.remove(str(WORKFLOWS.parent))
+        super().tearDown()
+
+    @staticmethod
+    def link(at, target):
+        try:
+            if os.name == "nt":
+                r = subprocess.run(["cmd", "/c", "mklink", "/J", str(at), str(target)], capture_output=True)
+                return r.returncode == 0
+            os.symlink(str(target), str(at), target_is_directory=True)
+            return True
+        except OSError:
+            return False
+
+    def access(self):
+        return self.wf.Access(self.env.project)
+
+    def W(self, *args):
+        code, out, err = self.env.run(WORKFLOWS, *args)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_other_spellings_of_a_denied_path_are_denied(self):
+        acc = self.access()
+        spellings = ["secrets/key.txt", "./secrets/key.txt", "secrets/./key.txt", "config//prod.env"]
+        if self.wf.FOLD_CASE:
+            spellings += ["SECRETS/key.txt", "config/PROD.ENV"]
+        if os.name == "nt":
+            spellings += ["secrets./key.txt", "config/prod.env.", "config/prod.env "]
+        for text in spellings:
+            self.assertIsNotNone(acc.why(text), text)
+        self.assertIsNotNone(acc.why("../outside/outside.txt"))
+        self.assertIsNone(acc.why("docs/readme.md"))
+
+    def test_a_link_to_a_hidden_or_outside_file_is_refused_where_a_file_is_named(self):
+        if not self.links:
+            self.skipTest("this account cannot create a junction or symbolic link")
+        acc = self.access()
+        self.assertIsNone(acc.why("docs/jsec/key.txt"), "the spelling alone does not show it")
+        self.assertIn("through a link", acc.why_file("docs/jsec/key.txt"))
+        self.assertIn("outside the project", acc.why_file("docs/jout/outside.txt"))
+        self.assertIsNone(acc.why_file("docs/readme.md"))
+
+    def test_discovery_and_detection_never_enter_a_link(self):
+        if not self.links:
+            self.skipTest("this account cannot create a junction or symbolic link")
+        (self.env.project / "secrets" / "package.json").write_text(json.dumps({"dependencies": {"vue": "3"}}))
+        (self.outside / "package.json").write_text(json.dumps({"dependencies": {"react": "18"}}))
+        data = self.W("detect", "--root", str(self.env.project))
+        self.assertEqual([c for c in data["components"] if c["path"].startswith("docs/")], [])
+        self.Kok("init", "--force")
+        raw = Path(self.where()["knowledge_index"]).read_bytes()
+        self.assertNotIn(b"docs/jsec", raw)
+        self.assertNotIn(b"docs/jout", raw)
+
+    def test_walks_skip_links_and_hash_full_content(self):
+        if not self.links:
+            self.skipTest("this account cannot create a junction or symbolic link")
+        names = [rel for rel, _ in RT.walk_files(self.env.project)]
+        self.assertFalse([n for n in names if n.startswith(("docs/jsec", "docs/jout"))], names)
+        self.assertTrue(RT.through_link(self.env.project, "docs/jsec/key.txt"))
+        self.assertFalse(RT.through_link(self.env.project, "docs/readme.md"))
+        big = self.env.root / "big.bin"
+        big.write_bytes(b"a" * (3 * 1024 * 1024 + 5))
+        self.assertEqual(RT.file_sha256(big), hashlib.sha256(big.read_bytes()).hexdigest())
+
+
+class ApprovalIntegrity(InfraCase):
+    """Approvals stay single-use and bound to what was shown (0.9.0)."""
+
+    def test_an_infra_approval_needs_its_own_showing_of_the_review(self):
+        self.registry()
+        self.observe()
+        oid = self.propose()
+        sha = self.review_sha(oid)
+        self.Iok("approve", oid, "--go", "go ahead with that restart", "--sha", sha[:12])
+        code, _, err = self.I("approve", oid, "--go", "yes again, go ahead", "--sha", sha[:12])
+        self.assertEqual(code, 1)
+        self.assertIn("already used by an approval", err)
+        sha = self.review_sha(oid)  # shown again
+        code, _, err = self.I("approve", oid, "--go", "go ahead with that restart", "--sha", sha[:12])
+        self.assertIn("repeats an earlier approval", err, "a replayed go is not a new reply")
+        self.Iok("approve", oid, "--go", "yes, restart it now", "--sha", sha[:12])
+
+    def test_config_metadata_never_hashes_a_hidden_file_by_another_spelling(self):
+        (self.env.project / ".claude").mkdir(exist_ok=True)
+        (self.env.project / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": {"deny": ["Read(./secrets/**)"]}}), encoding="utf-8")
+        (self.env.project / "secrets").mkdir()
+        self.env.write("secrets/key.txt", "SECRET-KEY-CANARY\n")
+        spellings = ["./secrets/key.txt", "secrets/./key.txt"]
+        if os.name == "nt" or sys.platform == "darwin":
+            spellings.append("SECRETS/key.txt")
+        if os.name == "nt":
+            spellings.append("secrets./key.txt")
+        self.registry(env="local", rid="dev-box", caps=("config-metadata",))  # deploy/nginx.conf: allowed
+        for path in spellings:
+            code, out, err = self.I("record", "add", "--stdin", stdin=json.dumps({
+                "id": "dev-box", "environment": "local", "kind": "server", "component": "shop",
+                "config_refs": ["deploy/nginx.conf", path], "capabilities": ["config-metadata"],
+                "env_source": "config:deploy/nginx.conf"}))
+            self.assertEqual(code, 1, (path, out, err))
+            self.assertRegex(err, r"excluded or Read-denied|plain form", path)
+            code, out, err = self.I("propose", "--stdin", stdin=json.dumps({
+                "target": "dev-box", "environment": "local", "operation": "config-metadata", "params": {"path": path},
+                "reason": "hash the config"}))
+            self.assertNotEqual(code, 0, (path, out))
+        secret_sha = hashlib.sha256((self.env.project / "secrets" / "key.txt").read_bytes()).hexdigest()
+        self.assertNotIn(secret_sha.encode(), b"".join(p.read_bytes() for p in self.env.runtime.rglob("*")
+                                                       if p.is_file()))
+
+
+class DeliveryBinding(DeliveryCase):
+    """A stage's approval stays bound to the exact files recorded, wherever they are (0.9.0)."""
+
+    def approved_ux(self):
+        self.new("full")
+        self.requirements()
+        self.Dok("record", self.did, "research", "--file", self.put("research.md", "# R\n"))
+        f = self.put("ux.md", "# UX v1\n")
+        self.Dok("record", self.did, "ux", "--file", f, "--covers", "R1")
+        self.Dok("approve", self.did, "ux-approval", "--go", "the journeys look right", "--sha", self.sha("ux")[:12])
+        self.assertEqual((self.status()["ux"], self.status()["ux-approval"]), ("complete", "complete"))
+        return f
+
+    def test_a_changed_work_file_makes_the_approved_stage_stale(self):
+        f = self.approved_ux()
+        f.write_text("# UX v1, edited after the approval\n", encoding="utf-8")
+        st = json.loads(self.Dok("status", self.did, "--json"))["stages"]
+        self.assertEqual(st["ux"]["status"], "stale", st["ux"])
+        self.assertIn("ux.md changed since v1", st["ux"]["reason"])
+        code, _, err = self.D("record", self.did, "ui", "--file", self.put("ui.md", "# UI\n"), "--covers", "R1")
+        self.assertNotEqual(code, 0, "nothing builds on a stale approval")
+
+    def test_a_changed_stored_copy_or_a_deleted_file_is_reported(self):
+        f = self.approved_ux()
+        copy = next(Path(self.work).parent.glob("stages/ux/v1/ux.md"))
+        copy.write_text("# tampered copy\n", encoding="utf-8")
+        self.assertIn("stored copy of ux.md", json.loads(self.Dok("status", self.did, "--json"))["stages"]["ux"]["reason"])
+        copy.write_text("# UX v1\n", encoding="utf-8")
+        self.assertEqual(self.status()["ux"], "complete")
+        f.unlink()
+        self.assertIn("ux.md is missing", json.loads(self.Dok("status", self.did, "--json"))["stages"]["ux"]["reason"])
+
+    def test_a_folder_is_recorded_without_what_its_links_lead_to(self):
+        self.new("full")
+        self.requirements()
+        self.Dok("record", self.did, "research", "--file", self.put("research.md", "# R\n"))
+        (self.env.project / "secrets").mkdir()
+        (self.env.project / "secrets" / "key.txt").write_text("SECRET-KEY-CANARY\n", encoding="utf-8")
+        (self.env.project / ".claude").mkdir(exist_ok=True)
+        (self.env.project / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": {"deny": ["Read(./secrets/**)"]}}), encoding="utf-8")
+        docs = self.env.project / "docs"
+        docs.mkdir()
+        (docs / "ux.md").write_text("# UX\n", encoding="utf-8")
+        if not PathResolution.link(docs / "jsec", self.env.project / "secrets"):
+            self.skipTest("this account cannot create a junction or symbolic link")
+        self.Dok("record", self.did, "ux", "--file", docs, "--covers", "R1")
+        stored = [p for p in self.env.runtime.rglob("*") if p.is_file()]
+        self.assertFalse([p for p in stored if b"SECRET-KEY-CANARY" in p.read_bytes()], "nothing through the link")
+        self.assertTrue([p for p in stored if p.name == "ux.md" and "stages" in p.parts])
+
+
+class GoSingleUse(LedgerTestCase):
+    """An outbound or inbound go covers one send and expires (0.9.0)."""
+
+    def approved(self):
+        e = Gates._staged(self)
+        e.ok("show-review", "T1")
+        e.ok("approve", "T1", "--go", "yes send it", "--sha", e.show()["payload"]["sha256"][:12])
+        return e
+
+    def test_verify_go_send_is_single_use(self):
+        e = self.approved()
+        self.assertIn("GO VERIFIED", e.ok("verify-go", "T1"))
+        self.assertIn("GO VERIFIED", e.ok("verify-go", "T1"), "a read-only check uses nothing")
+        self.assertIn("cannot be used again", e.ok("verify-go", "T1", "--send"))
+        code, out, _ = e.T("verify-go", "T1", "--send")
+        self.assertEqual(code, 1)
+        self.assertIn("already used for a send", out)
+        self.assertIn("GO VERIFIED", e.ok("verify-go", "T1"), "the gate's later check still sees a valid go")
+
+    def test_an_old_go_cannot_be_used_for_a_send(self):
+        e = self.approved()
+        lines = Path(e.ledger).read_text(encoding="utf-8").splitlines()
+        tasks = [json.loads(x) for x in lines]
+        tasks[0]["approval"]["at"] = "2020-01-01T00:00:00+00:00"
+        Path(e.ledger).write_text("".join(json.dumps(t) + "\n" for t in tasks), encoding="utf-8")
+        code, out, _ = e.T("verify-go", "T1", "--send")
+        self.assertEqual(code, 1)
+        self.assertIn("more than 24 hours old", out)
+
+
+class RoutingStability(unittest.TestCase):
+    """Ordinary development does not load infrastructure or delivery context on one incidental word (0.9.0)."""
+
+    def route(self, text):
+        r = subprocess.run([sys.executable, "-I", "-B", str(WORKFLOWS), "suggest", "--text", text, "--no-detect"],
+                           capture_output=True, timeout=60)
+        return re.findall(r"(?m)^\s+workflow\s+(\S+)", r.stdout.decode("utf-8", "replace"))
+
+    def test_incidental_words_do_not_pull_in_governance_playbooks(self):
+        self.assertEqual(self.route("Add a unit test for the deploy date formatter in src/utils"), ["qa"])
+        self.assertEqual(self.route("Fix the deploy date test"), ["qa"])
+        self.assertEqual(self.route("Make the deploy button responsive on the checkout page"), ["frontend"])
+        self.assertEqual(self.route("Fix the server-side validation error in the order controller"), ["backend"])
+
+    def test_consequential_and_plain_requests_still_route(self):
+        self.assertEqual(self.route("Deploy the new release to production and restart nginx")[:1], ["devops"])
+        self.assertEqual(self.route("Build the dashboard from this meeting transcript with the client")[:1],
+                         ["product-delivery"])
+        self.assertEqual(self.route("Inventory our cryptography for post-quantum readiness")[:1], ["crypto-readiness"])
+        self.assertEqual(self.route("What does OrderService total return for an empty cart?"), [])
+        self.assertEqual(self.route("Fix the typo Totla in the order summary heading"), [])
+
+
+class ReleaseReadiness(LedgerTestCase):
+    """0.9.0 release check: dispatch snapshots follow the read policy; delivery approvals need the version shown."""
+
+    def test_dispatch_snapshot_never_reads_a_restricted_file_but_still_sees_it_change(self):
+        e = self.env
+        (e.project / ".claude").mkdir()
+        (e.project / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": {"deny": ["Read(./secrets/**)"]}}), encoding="utf-8")
+        (e.project / "secrets").mkdir()
+        (e.project / "secrets" / "key.txt").write_text("SECRET-KEY-CANARY\n", encoding="utf-8")
+        e.write("hello.txt", "hi\n")
+        e.start()
+        e.task()
+        e.ok("set", "T1", "dispatched")
+        secret_sha = hashlib.sha256((e.project / "secrets" / "key.txt").read_bytes()).hexdigest()
+        snap = next(e.runtime.rglob("snapshots/T1-1.json"))
+        files = json.loads(snap.read_text(encoding="utf-8"))["files"]
+        self.assertTrue(files["secrets/key.txt"].startswith("restricted:"), files)
+        self.assertNotEqual(files["hello.txt"][:12], "restricted:", "allowed files are hashed as before")
+        (e.project / "secrets" / "key.txt").write_text("SECRET-KEY-CANARY, rotated\n", encoding="utf-8")
+        e.write("hello.txt", "hello world\n")
+        e.evidence()
+        package = max(e.runtime.rglob("*.md"), key=lambda p: p.stat().st_mtime).read_text(encoding="utf-8")
+        self.assertIn("secrets/key.txt", package)
+        self.assertIn("compared by size and modification time only", package)
+        stored = b"".join(p.read_bytes() for p in e.runtime.rglob("*") if p.is_file())
+        self.assertNotIn(secret_sha.encode(), stored)
+        self.assertNotIn(b"SECRET-KEY-CANARY", stored)
+
+
+class ReleaseReadinessDelivery(DeliveryCase):
+    """A delivery approval needs the exact version shown first (0.9.0, as the ledger's show-review)."""
+
+    def latest_sha(self, stage):
+        data = json.loads((self.work.parent / "delivery.json").read_text(encoding="utf-8"))
+        return data["records"][stage][-1]["sha"]
+
+    def test_a_delivery_version_is_approved_only_after_it_was_shown(self):
+        self.new("full")
+        self.Dok("record", self.did, "requirements", "--file", self.put("requirements.md", REQS))
+        sha1 = self.latest_sha("requirements")
+        code, _, err = self.D("approve", self.did, "requirements", "--go", "yes, these are right", "--sha", sha1[:12])
+        self.assertEqual(code, 1)
+        self.assertIn("never shown", err)
+        self.assertIn("SHOWN: requirements v1", self.Dok("show", self.did, "requirements"))
+        self.Dok("record", self.did, "requirements", "--file", self.put("requirements.md", REQS + "\nR9: one more.\n"),
+                 "--reason", "the client added R9")
+        sha2 = self.latest_sha("requirements")
+        code, _, err = self.D("approve", self.did, "requirements", "--go", "yes, these are right", "--sha", sha2[:12])
+        self.assertIn("never shown", err, "showing v1 does not cover v2")
+        self.Dok("show", self.did, "requirements")
+        self.assertIn("APPROVED: requirements v2", self.Dok("approve", self.did, "requirements", "--go",
+                                                            "yes, these are right", "--sha", sha2[:12]))
 
 if __name__ == "__main__":
     unittest.main()

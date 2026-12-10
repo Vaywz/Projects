@@ -127,7 +127,7 @@ the hashes of the payload and the review, and sends you back for step 8 with the
 
 Send exactly the payload that was reviewed and approved: the same recipients, text, attachments and
 commits. If anything changes after the go (a new commit, an edited attachment, another recipient),
-review the change and ask again. In the Concierge pipeline, the ledger's `verify-go` must print
+review the change and ask again. In the Concierge pipeline, the ledger's `verify-go --send` must print
 GO VERIFIED before you send. Afterwards confirm what happened (push output, message id, share link
 and its permission) and tell the user.
 

@@ -90,7 +90,8 @@ One round is one attempt (`T set ID dispatched`).
    repeat the session's goal. A change request: `T set ID pending --user '[their words]'` (a new
    round, a new review, a new go). A no: `T set ID cancelled`.
 5. **Send or install.** Executor in EXECUTE with the approval attached (`T show ID`):
-   `T verify-go ID` must print `GO VERIFIED`; then it sends exactly the payload (push the approved
+   `T verify-go ID --send` must print `GO VERIFIED` (it refuses a go already used or older than 24 hours,
+   and records this use: one go covers one send); then it sends exactly the payload (push the approved
    commit sha, not the branch tip; use the body files from the payload folder; the listed recipients
    only) or installs the sanitized folder and writes the `vetted` record, and confirms: push output,
    `git ls-remote`, PR link, message id, installed hash. On `NO VALID GO` it stops. If the send needs a

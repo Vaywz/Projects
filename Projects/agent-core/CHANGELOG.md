@@ -1,5 +1,108 @@
 # Changelog
 
+## 0.9.0
+
+Stabilization: no new feature. Confirmed defects in locking, read restrictions, approvals and routing are
+fixed, each with a regression test that fails on 0.8.0. Everything in 0.8.0 is kept: the five agents, nine
+skills, fourteen playbooks, eleven stack notes, the three modes, budgets and anti-loop rules, intent and
+revisions, adaptive verification, the two-stage Blind Judge, Review Arbitration, analytics and distillation,
+the Knowledge Engine, product delivery, visual QA and experimental Penpot, infrastructure governance, the
+Sentinel, crypto readiness, every gate and the runtime isolation. Design: `docs/decisions/0016`.
+
+Fixed (severity as found):
+
+- **HIGH - lock ownership.** The ledger, delivery, infrastructure and knowledge-build locks were files that any
+  waiter deleted once they looked older than 120 seconds, and that the holder deleted on release without
+  checking: an active writer could lose its lock and then remove the next writer's, so two writers could
+  overlap, lose updates or reuse an approval. All four now use one `FileLock` held through the operating system
+  (`fcntl.flock` / `msvcrt.locking`): never broken by age, released by the operating system when its process
+  ends. A lock file of a still-running 0.8.0 writer (no 0.9.0 mark, younger than 120 seconds, 0.8.0's own rule)
+  is waited for; an abandoned one is reused. Atomic writes now fsync and always remove their temporary file.
+- **HIGH - read restrictions by another spelling or a link.** `Read()` deny rules and `K exclude` were matched
+  against the path as written: `./x`, `a/./b`, another letter case or a trailing dot (Windows), or a Windows
+  junction reached a hidden or outside file. Reproduced: `I run` of `config-metadata` hashed a Read-denied file
+  and a file outside the project; an `env_source` worked as a content oracle; `D record --file <folder>` copied
+  a denied file and an outside file into the runtime through junctions; discovery indexed components behind a
+  junction. Now the spelling is normalised and matched case-insensitively on Windows and macOS, an explicitly
+  named file is checked where it really leads (links resolved through metadata, before any byte is read), and
+  walks, copies and snapshots never follow a symbolic link or junction.
+- **HIGH - knowledge returned after it became restricted.** Without a rebuild, `inspect` still showed technology
+  records detected from a now-denied file; a `relate` brought back a hidden decision as a stub with its
+  relation; `K init`'s change report named hidden records; `K memory --dir` read Read-denied project files;
+  learning candidates about a denied path were listed (`learn list`, `context --include-candidates`). Each is
+  hidden or refused now; nothing recorded is deleted.
+- **HIGH - delivery approval not bound to the recorded file.** A stage file in the delivery's `work/` folder, the
+  stored copy, or a deleted project file could change after the UX/UI approval and the stage stayed complete.
+  Every recorded file and its copy are re-hashed; a change or a missing file makes the stage stale.
+- **MEDIUM - ledger dispatch snapshots hashed restricted files.** The snapshot the ledger takes at dispatch
+  hashed every project file, excluded and Read-denied ones included, into the runtime. Such files are now
+  compared by size and modification time only (never opened), and the evidence package says so.
+- **MEDIUM - delivery approval without a showing.** `D approve` accepted the hash prefix of a version that was
+  never shown. `D show DID STAGE` now records the showing of the latest unapproved version (as the ledger's
+  `show-review`), and `D approve` refuses a version that was not shown; no extra step, the documented one is
+  enforced.
+- **MEDIUM - reusable, non-expiring gate go.** `verify-go` only read the approval, so one outbound or inbound go
+  could cover any number of sends, forever. `T verify-go ID --send` (the Executor, right before the send)
+  refuses a go already used or older than 24 hours and records the use; plain `verify-go` stays read-only.
+  A symbolic link in a payload is now bound to its target's content as well as its target path.
+- **MEDIUM - infrastructure re-approval without a new showing.** After an approval expired, the same showing of
+  the review and the same go words renewed it. Each approval now needs its own showing, younger than the
+  approval age limit, and a go that does not repeat an earlier one word for word.
+- **MEDIUM - size and time instead of content.** Files over 50 MB were compared by size and modification time
+  (dispatch snapshots, delivery files, the demo freeze). They are hashed in full, in chunks.
+- **MEDIUM - routing.** One incidental word pulled in a governance playbook beside the real one ("add a unit
+  test for the deploy date formatter" loaded `devops`). `devops`, `crypto-readiness` and `product-delivery`
+  need two trigger words to be added as a second playbook, and ties prefer the lighter playbook.
+- **LOW - publication layout.** The manifest tests failed in the marketplace repository, where the dev-only
+  `marketplace.json` is absent. They now find the manifest that publishes the folder in either layout and check
+  its structure and version agreement; a folder no manifest publishes still fails.
+- **LOW - evidence text.** Detected technologies name the real file they came from (no more "pyproject.toml /
+  requirements.txt / setup.py"), so the read policy can hide them.
+
+Performance (measured, Windows 11, Python 3.12.10, `tests/benchmark_deterministic.py`, 2000 synthetic files,
+median of 5, two interleaved rounds, 0.8.0 then 0.9.0): delivery `freeze-check` 1.09 s -> 0.94 s (small files are
+hashed in one read; the snapshot walk no longer goes through `os.walk`); knowledge full build 0.43 s -> 0.43-0.47 s;
+refresh with nothing changed 0.25 s -> 0.26 s; `detect` 0.18 s -> 0.20 s (link checks); a locked ledger write
+0.22 s -> 0.23 s (fsync about 1 ms, the lock about 1 ms). Initial context of the agents is unchanged apart from a
+few words (characters of each agent's prompt plus its preloaded skills, an estimate, not measured tokens):
+Concierge 50,836 -> 50,923, Executor 20,553 -> 20,588, Judge 17,947, Observer 16,512 and DevOps 15,189 unchanged.
+`docs/benchmark-protocol.md` describes the live A/B comparison with plain Claude Code (tokens, time, invocations, success); it has not been run.
+
+Tests: 185 deterministic tests (155 kept, 30 added), standard library only, on synthetic fixtures.
+
+Enforced and instruction only: the lock, the read policy (spelling, links, walks), the stage and payload hashes,
+the single use and expiry of `verify-go --send`, the infrastructure re-approval rules and the routing rule are
+enforced by the scripts. That the Executor runs `verify-go --send` before a send, and that a `--go` is really the
+user's reply, rest on the agents following their instructions: the scripts receive text, they do not
+authenticate anyone. The tool lists of the DevOps, Judge and Observer agents (Read, Glob, Grep) are enforced by
+Claude Code; the Builder's and Concierge's shells are not narrowed by the plugin.
+
+Known limitations: tested on Windows 11 only (Python 3.12.10); the `fcntl` path for Linux and macOS is written but
+not run. Symbolic links could not be created on the test machine without elevation: junction cases are tested,
+symbolic-link cases skip there. Hard links are not detected. Deny rules are read from the project's own settings
+files only, not from user or managed settings. Matching is case-insensitive on Windows and macOS, which may hide
+more than Claude Code does. The demo freeze still leaves out build output and dot folders (a recorded snapshot,
+not a lock). Restricted files in a dispatch snapshot are compared by size and time only. A 0.8.0 process can
+still break a 0.9.0 lock that it sees older than 120 seconds (0.8.0's own rule); upgrade by closing every older
+session first (README, Update). An infrastructure change can be proposed without a ledger task. The journal is tamper-evident, not tamper-proof.
+Live validation (Windows 11, one synthetic project with a local bare Git repository as its remote, Claude Code
+sessions running the installed 0.9.0, confirmed from the session records): FAST routing; a STANDARD task through
+Builder and Judge; a requirement correction and a follow-up task; the execution budget kept across these steps; an
+outbound review with the user's explicit go recorded; `T verify-go ID --send` followed by the authorized push to the
+local repository; and a second `verify-go` of the same completed outbound task refused. No Git transfer left the
+machine. Not verified live: that the single use of a go is enforced before a task completes (the refusal above was
+seen only after the task had completed; the single use and expiry are covered by the deterministic tests).
+
+Out-of-band push seen during the live test: in an earlier test session a branch was pushed to the local test
+repository outside the gate, without a ledger task reaching `verify-go --send`. The user had that task cancelled and
+the push recorded as out-of-band, without retroactive approval; the audit history was kept. AgentCore can refuse a
+go and record what its own commands do, but it cannot technically stop a Git command run by the Builder's or
+Concierge's shell against its instructions, by another Claude Code session or by the user in a terminal.
+
+Upgrade: mixed-version locking is only partly compatible (see above), so close every older AgentCore session
+before upgrading. Untested: the live A/B token benchmark (`docs/benchmark-protocol.md`), Linux, macOS, Penpot and
+every live infrastructure integration.
+
 ## 0.8.0
 
 Infrastructure governance: safe, bounded, auditable work on servers, deployments, backups,

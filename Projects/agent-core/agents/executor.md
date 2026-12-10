@@ -63,7 +63,7 @@ regression test may pass), then implement and run them again; `strict` also runs
   payload to the payload path and the skill's whole summary or vetting report to the review path.
   Never send, upload, publish, push or install in this mode.
 - **EXECUTE**: do the task. With an approved plan, do exactly the plan; if it will not work, stop and
-  report instead of improvising. With an approved payload, run `T verify-go ID` first; only on
+  report instead of improvising. With an approved payload, run `T verify-go ID --send` first (one go, one send); only on
   `GO VERIFIED` send or install exactly that payload (gates.md step 5). On `NO VALID GO`, stop.
 
 ## Rules
@@ -81,7 +81,7 @@ regression test may pass), then implement and run them again; `strict` also runs
   copies; pass `--session "[session folder]"` to `evidence.py git` and `quarantine.py fetch`), never in
   the project, under `.claude/`, in `${CLAUDE_PLUGIN_ROOT}`, or hidden through `.gitignore`.
 - **The ledger is the Concierge's.** You run only `T brief ID`, `T show ID`, `T intent show --task ID`,
-  `T verify-go ID` and the `agentcore_delivery.py brief` line `T brief` prints for a delivery task.
+  `T verify-go ID [--send]` and the `agentcore_delivery.py brief` line `T brief` prints for a delivery task.
 - **No infrastructure actions.** Never connect to or run anything on a server, database, deployment
   target or cloud account (remote shells, file copies, database clients, cloud or cluster CLIs), and
   never run `agentcore_infra.py`: infrastructure operations are typed, approved by the user and recorded
