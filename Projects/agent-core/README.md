@@ -1,6 +1,6 @@
 # AgentCore
 
-AgentCore (`agent-core`, version 0.9.0) is HITEXIS's Claude Code plugin for any project: a review
+AgentCore (`agent-core`, version 1.0.0-rc.2) is HITEXIS's Claude Code plugin for any project: a review
 before anything leaves the machine, vetting before anything comes in, one process for changing skills
 and instructions (with controlled project learning), instructions instead of hooks, pull requests only
 for Claude configuration repositories, the opt-in Concierge pipeline, in which every task is planned
@@ -20,6 +20,17 @@ the exact reviewed operation and observed state, a hash-chained journal and drif
 remote execution (operations are planned, simulated and handed over). 0.9.0 is a stabilization release:
 ownership-safe locks, link- and spelling-safe read restrictions, single-use and expiring gate approvals,
 full-content hashing and tighter routing, with no new feature (CHANGELOG, `docs/decisions/0016`).
+1.0.0-rc.1 is a release candidate with no new feature: less always-loaded and preloaded text (the read-only
+agents carry a short role contract instead of the whole operating rules, the Concierge reads its dispatch
+procedure only before a changing task), a knowledge read path that never refreshes the index when the user
+asks for none (`--no-refresh`), and no repeated questions about what the user already decided
+(CHANGELOG, `docs/decisions/0017`). 1.0.0-rc.2 follows the first live A/B/C benchmark: a light mode
+for low-risk changes that deterministic checks fully verify (one Builder, no Judge, escalation to
+standard otherwise), plain ledger commands that permission rules can match, and `--intent U0` for the
+original request (CHANGELOG, `docs/decisions/0018`). In one live FIX session, light mode took 18 API
+calls and 82 s, against 25 calls and 203 s for rc.1's standard run. That is a single run with different
+cache conditions and launch options, not a stable measurement. Light mode verifies with deterministic
+checks only, without independent Judge review (CHANGELOG, "Live follow-up").
 
 AgentCore was previously distributed as `hitexis-hive-mind` from the marketplace `hitexis`. To move
 an existing installation, see [Upgrading from hitexis-hive-mind](#upgrading-from-hitexis-hive-mind).
@@ -36,7 +47,7 @@ What changed: [CHANGELOG.md](CHANGELOG.md).
 ## Layout
 
 ```
-.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.9.0)
+.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 1.0.0-rc.2)
 .claude-plugin/marketplace.json     marketplace "agent-core", listing this folder as its plugin
 .gitattributes                      LF line endings in the repository, for every OS
 agents/                             concierge, devops, executor, judge, observer
@@ -52,7 +63,8 @@ skills/pushing-configuration/       pushes of Claude configuration repositories 
 skills/vetting-inbound-skills/      quarantine and vetting of outside content (references, scripts/quarantine.py, scan.py)
 skills/managing-skills/             every change to skills, agents, hooks and CLAUDE.md; project knowledge (references, scripts/inventory.py)
 skills/deciding-on-hooks/           hook requests: instructions first; a hook asks, never blocks
-skills/task-ledger/                 the Concierge's ledger, budgets, gates, intent and review quality (references/gates.md, quality.md, scripts/tasks.py)
+skills/task-ledger/                 the Concierge's ledger, budgets, gates, intent and review quality (references/gates.md, quality.md,
+                                    dispatch.md, ledger-reference.md, scripts/tasks.py)
 skills/specialized-workflows/       router, playbooks (references/workflows/), stack notes (references/stacks/),
                                     product-delivery stage references (references/delivery/), infrastructure
                                     governance and playbooks (references/infrastructure/), scripts/workflows.py
@@ -60,6 +72,10 @@ docs/decisions/                     architecture decision records
 docs/penpot-setup.md                optional Penpot MCP setup and authentication (the user's own)
 docs/optional-integrations.md       designs for optional extensions (OpenAI Observer, Codex, security readiness); Penpot pointer
 tests/test_agentcore.py             deterministic tests (standard library; no agents, models or network)
+tests/benchmark_deterministic.py    timings of the plugin's scripts on a synthetic repository
+tests/context_size.py               characters (and estimated tokens) of what the plugin puts into context
+tests/session_usage.py              token usage, tool calls and timing of one session from its transcript (live A/B)
+docs/benchmark-protocol.md          how to compare plain Claude Code and AgentCore versions
 CONTRIBUTING.md                     maintenance, release and how projects propose core changes
 ```
 
@@ -100,19 +116,24 @@ The full text is in `skills/operating-rules/SKILL.md`.
 ## Execution modes and budgets
 
 The Concierge picks a mode for each session and says which; the user can name one instead ("fast",
-"strict"). No mode skips a gate, an approval or the Judge for a change.
+"strict"). No mode skips a gate or an approval; only light mode completes a change without the Judge,
+on deterministic checks the ledger verifies.
 
-| | fast | standard | strict |
-|---|---|---|---|
-| For | small read-only questions, one-file changes | ordinary development and bug fixes | security, architecture, complex migrations, hard-to-undo work |
-| Flow | one task; Judge for any change | Builder, then Judge; Observer for risky tasks | plan, Observer SAFETY, Builder, evidence, Judge for every changing task |
-| Tasks per session | 1 | 3 | 5 |
-| Attempts per task | 1 | 2 | 3 (the third after an Observer LOOP review) |
-| Agent invocations per session | 3 | 16 | 40 |
-| Planning / Judge / Observer invocations | 0 / 1 / 0 | 6 / 6 / 4 | 15 / 15 / 20 |
-| Agents at once | 2 | 2 | 2 |
-| Target duration | 180 s | 600 s | 1200 s |
-| Builder's corrective verification cycles, inside its one run (checked afterwards from its record, not a live stop) | 0 | 2 | 3 |
+| | fast | light | standard | strict |
+|---|---|---|---|---|
+| For | small read-only questions, one-file changes | one low-risk change that checks fully verify (typo, text, formatting, isolated bug fix with a focused test) | ordinary development and bug fixes | security, architecture, complex migrations, hard-to-undo work |
+| Flow | one task; Judge for any change | one Builder; done on the registered checks re-run after it, within the task's paths; no Judge; anything more escalates to standard | Builder, then Judge; Observer for risky tasks | plan, Observer SAFETY, Builder, evidence, Judge for every changing task |
+| Tasks per session | 1 | 1 | 3 | 5 |
+| Attempts per task | 1 | 1 | 2 | 3 (the third after an Observer LOOP review) |
+| Agent invocations per session | 3 | 1 | 16 | 40 |
+| Planning / Judge / Observer invocations | 0 / 1 / 0 | Builder only | 6 / 6 / 4 | 15 / 15 / 20 |
+| Agents at once | 2 | 1 | 2 | 2 |
+| Target duration | 180 s | 300 s | 600 s | 1200 s |
+| Builder's corrective verification cycles, inside its one run (checked afterwards from its record, not a live stop) | 0 | 1 | 2 | 3 |
+
+Light mode never takes a gate, a risky task, a playbook, product delivery or infrastructure work (the
+ledger refuses them), and its result says "verified by checks, no independent review". Fast mode is
+unchanged.
 
 What is enforced, and how:
 
@@ -312,7 +333,7 @@ For work on servers, deployments, backups, certificates and environments
 (`python3 -I -B "[plugin folder]/lib/agentcore_infra.py"`), keeps facts in the runtime directory per
 project, and an optional read-only `devops` agent drafts records and plans.
 
-**AgentCore executes nothing on a server.** No remote executor exists in 0.9.0: an operation is
+**AgentCore executes nothing on a server.** No remote executor exists in this version: an operation is
 proposed, checked, simulated (a dry run that runs nothing) and, after your approval, handed over for a
 person or a separately approved system to run. The only operation it runs is `config-metadata`, which
 hashes a project file locally. Without a restricted executor it fails safe: `I run` is denied.
@@ -388,7 +409,8 @@ ordinary requests to Claude that `managing-skills` handles; the plugin adds no s
 | Ask | Runs |
 |---|---|
 | "initialise project knowledge" | `K init` |
-| "what does AgentCore know about this project?" | `K summary` (with a graph summary) |
+| "what does AgentCore know about this project?" | `K summary` (with a graph summary; refreshes an outdated index) |
+| "... but do not rebuild or refresh the index" | `K summary --no-refresh`, `K context ... --no-refresh` (read-only; say OUTDATED; the current read policy still applies) |
 | "what do we know about [task]?" | `K context --text "[task]"` (`--component backend` for one application) |
 | "why did the knowledge search find nothing?" / "is the knowledge index ready?" | `K status`, `K inspect` (read-only) |
 | "leave the legacy/ folder out" | `K exclude --add legacy/**` (kept in the runtime, enforced by the scripts; see knowledge-engine.md for what is enforced and what is only an instruction) |
@@ -579,6 +601,19 @@ Then restart Claude Code (running sessions keep the old version). For a local-co
 replace the folder's contents with the new version first. Runtime state in the AgentCore runtime
 directory and every project's own `CLAUDE.md` and `.claude/` are kept across updates.
 
+From 1.0.0-rc.1 to 1.0.0-rc.2: nothing to migrate and nothing is created in your projects; ledgers and
+the runtime directory are unchanged (evidence written from now on also stores each check's exit code
+and time). Close every older session first and restart Claude Code.
+
+From 0.9.0 to 1.0.0-rc.1: nothing to migrate and nothing is created in your projects; no record in the
+runtime directory is rewritten. Close every 0.9.0 session first, as for any upgrade (the lock format is
+unchanged). A Concierge session started under 0.9.0 can be continued afterwards (`L sessions`): the
+ledger, its files and every command are the same. Every project's knowledge index reads
+OUTDATED once after the upgrade, because its fingerprint includes the plugin version (as after every
+earlier upgrade): the next refreshing command rebuilds it, or `--no-refresh` reads it as it is. The Judge,
+Observer and DevOps agents no longer preload `operating-rules`; their own prompts carry the rules their
+role needs. Restart Claude Code to load the new agents.
+
 From 0.8.0 to 0.9.0: nothing to migrate and nothing is created in your projects; no record in the
 runtime directory is rewritten or deleted. Upgrade procedure: finish or close every Claude Code
 session that runs AgentCore 0.8.0 (Concierge sessions included), update, then start new sessions.
@@ -667,7 +702,10 @@ claude --add-dir "$state"
 claude --add-dir "$state" --agent agent-core:concierge
 ```
 
-Keep `--add-dir` before `--agent` (it takes several values). Always use the full agent name
+Keep `--add-dir` before `--agent` (it takes several values). Without it, every read and write of the
+runtime directory (evidence, reviews, payloads) asks for permission. The agents write ledger commands as
+plain commands, so allow rules you choose to keep in a project can match them; AgentCore never adds
+or widens permission rules itself. Always use the full agent name
 `agent-core:concierge`: a project or personal agent called `concierge` would win over the plugin's.
 Never set `agent` in a settings file. Load the plugin outside the HITEXIS Hive Mind configuration
 repository, the source this plugin was built from: that repository has its own copies of these skills

@@ -1,5 +1,200 @@
 # Changelog
 
+## 1.0.0-rc.2
+
+Benchmark-driven release candidate. Everything in 1.0.0-rc.1 is kept: the five agents and their tools, nine skills,
+fourteen playbooks, eleven stack notes, every gate and approval, the Blind Judge for standard and strict, the
+Knowledge Engine, intent tracking, adaptive TDD, Review Arbitration, product delivery, infrastructure governance and
+every stabilization fix. Design: `docs/decisions/0018`.
+
+First live A/B/C benchmark (one pass, Windows 11, Sonnet, medium effort, `acceptEdits`, the same synthetic project;
+A plain Claude Code, B AgentCore 0.9.0 installed, C rc.1 through `--plugin-dir`). Measured from the transcripts. API
+duration and interruptions were entered by the operator. Corrections are recorded in the benchmark's own results,
+with the originals kept:
+
+| | FAST A | FAST B | FAST C | FIX A | FIX B | FIX C |
+|---|---|---|---|---|---|---|
+| success (all checks) | yes | yes | yes | yes (corrected) | yes (corrected) | yes |
+| first request, tokens | 42,007 | 28,278 | 26,082 | 42,010 | 28,281 | 26,085 |
+| API calls / tool calls / extra agents | 2 / 1 / 0 | 2 / 1 / 0 | 2 / 1 / 0 | 5 / 6 / 0 | 23 / 30 / 2 (corrected from 22) | 25 / 30 / 2 |
+| cache write / cache read / output tokens | | | | 18,917 / 196,460 / 1,024 | 162,469 / 783,359 / 11,971 (corrected) | 102,886 / 922,154 / 12,462 |
+| work time (transcript) / API duration | | | | 12.3 s / 14 s (corrected from 3) | 298.3 s (corrected) / 79 s | 203.4 s / 81 s |
+| interruptions | 0 | 0 | 0 | 0 | about 2 (approximate) | 16 |
+
+Corrections:
+- FIX A and FIX B had been marked failed only because the interpreter wrote untracked `__pycache__/*.pyc` files.
+- FIX A's API duration was mistyped.
+- FIX B's session continued in a second transcript file that repeats the first and adds the final answer. Counted
+  once per message id, this gives one more API call, and its work time leaves out the later `/exit`.
+
+One pass proves no stable difference. The first request shrank, but the standard FIX path used several times plain
+Claude Code's calls and time, for the same result.
+
+Causes found in the transcripts (FIX C):
+- The full pipeline ran for a change deterministic checks fully verify: a Concierge, a Builder and a Judge.
+- Three reference files were read before planning.
+- About nine ledger calls were written as compound shell commands (`cd ... && L=...; T=...; $T ...`).
+- One refused call: `add-task --intent U0`. The references name the original request U0, but the ledger accepted
+  only `intent.jsonl` ids.
+- One `add-task --help` lookup.
+- Project files were read with `cat` before dispatch.
+- The Builder deleted `__pycache__` with `rm -rf`.
+
+Added:
+- **Light mode** (`mode light`), for one low-risk change that deterministic checks fully verify. It has one task,
+  one attempt and one Builder, and no Judge, Observer or planner. The task needs `--file` and `--check`; a gate, a
+  risky task, a playbook, delivery or infrastructure work and the `strict` profile are refused. It is done only when
+  the ledger confirms:
+  - the Builder completed;
+  - every registered check was re-run after the Builder and exited 0;
+  - the changes stay within the task's paths (untracked Python bytecode aside);
+  - nothing changed since the evidence;
+  - a `tdd` task has its complete record.
+
+  Otherwise the Concierge escalates with `mode standard --reason`, which brings standard's limits and the Judge. The
+  result line records that verification was deterministic only. A light task reads only dispatch.md and runs no
+  routing or knowledge lookup. Fast is unchanged. Infrastructure and delivery bindings refuse light as they refuse
+  fast.
+
+Fixed:
+- **LOW - `--intent U0` refused.** `add-task --intent U0` is accepted (the original request). A follow-up of done
+  work still needs a later `U#`.
+- **LOW - commands that always ask.** The Concierge and the task ledger skill say to write each call as one plain
+  command from the project folder (no `cd`, shell variables, `&&` or `;`), to use the command table instead of
+  `--help`, and to read project files with Read, Glob and Grep. The Builder runs tests as plain commands and does
+  not delete generated caches. Nothing in the permission settings changed.
+
+Permission prompts (FIX C, 16 counted by the operator; transcripts do not record prompts, so this split is inferred
+from the tool calls):
+- About 11 come from compound shell commands: ledger calls, `cat`, `cd ... && python -m unittest | tail`, and
+  `rm -rf`. These are what the plain-command rule addresses.
+- About 5 are reads outside the project:
+  - plugin reference files, because the benchmark loaded rc.1 from a folder outside the project with
+    `--plugin-dir`;
+  - the Judge's evidence in the runtime directory, because the benchmark launched without the `--add-dir` for the
+    runtime directory that README "Launch" prescribes. This is a benchmark configuration effect, not the release.
+- One is the check line `T checks` prints, which runs a project command through a redirect and always asks. It
+  stays: it is the user's own permission for running a project command.
+
+The benchmark's "about 2" for 0.9.0 is approximate and was not reconciled with its similar tool calls.
+
+Verification: a Builder's own runs stay self-reported (its record). The registered checks the Concierge re-runs are
+the independent deterministic evidence. In standard and strict the Judge still reviews it all, unchanged. The one
+repeated run in the benchmark is intended: the Builder's last run, then the Concierge's independent re-run. Light
+mode removes the separate Judge only where checks are sufficient. No agent may report a check that did not run as
+run (unchanged).
+
+Tests: 201 deterministic tests (194 kept, two of them updated for the new version and the dispatch.md wording, 7
+added: light mode and the command reference, which checks that every ledger command and flag the instructions name
+exists). Startup context from `tests/context_size.py`, in characters: Concierge session 42,623 -> 43,968 (+1,345,
+about 336 tokens estimated), Builder 18,239 -> 18,454; the other agents are unchanged.
+
+Live follow-up, measured (arm D: this version through `--plugin-dir`, the same FIX prompt and project, one session).
+The Concierge chose light mode by itself, and the task finished with one Builder invocation and no Judge. The
+registered checks passed, the scope was correct (only `shop/orders.py` and `tests/test_orders.py`), and the new
+test fails on the original code. All seven benchmark runs (FAST A-C, FIX A-D) pass after the corrections above.
+
+| FIX, one session each | C: rc.1, standard | D: rc.2, light |
+|---|---|---|
+| agents (Builder / Judge) | 1 / 1 | 1 / 0 |
+| API calls / tool calls | 25 / 30 | 18 / 24 |
+| tokens accounted (input + cache write + cache read + output) | 1,037,556 | 738,320 |
+| work time (transcript) / API duration (`/cost`) | 203.4 s / 81 s | 82.0 s / 49 s |
+| permission interactions (operator's count) | 16 | 11 |
+| first request: tokens, share read from cache | 26,085, 51% (partly warm) | 26,380, 0% (cold) |
+
+How to read this:
+- These are single runs with different cache conditions. D started cold, so its first request had to write its
+  whole context to the cache.
+- The launch also differed. D added the documented `--add-dir` for its runtime directory, which A-C lacked, so
+  fewer permission interactions cannot be credited to rc.2 alone.
+- One session per arm shows a direction, not a stable difference. Model variance and cache state can move every
+  number.
+- Light mode used deterministic verification only: the Concierge's re-run of the registered checks, without an
+  independent Judge review.
+- The earlier estimate of 10-15 API calls was too low: 18 were measured. Only the figures in the table are measured;
+  the token estimates for context sizes above are estimates.
+
+Limitations:
+- Light assurance is only as good as the checks the Concierge chose: a criterion no check covers is unverified.
+- Light routing for authentication, authorization, security, data, production, destructive or architectural work
+  is excluded by the Concierge's instructions only. The ledger enforces the structural conditions: no gate, risky
+  flag, playbook, delivery or infrastructure work or `strict` profile, plus named files, at least one check, and the
+  checks-after-Builder, scope and freshness rules.
+- AgentCore is not a technical sandbox: the Builder's and Concierge's shells are not narrowed by the plugin, and it
+  cannot control other Claude Code sessions or terminal commands.
+- The check-time comparison has one-second resolution.
+- Plain commands and reading less are instructions; the ledger cannot see how a command was written.
+- Windows only.
+- The benchmark has one pass per arm. Linux, macOS, Penpot and live infrastructure integrations remain untested.
+
+## 1.0.0-rc.1
+
+Release candidate: efficiency and one confirmed defect, no new feature. Everything in 0.9.0 is kept: the five
+agents and their tools, nine skills, fourteen playbooks, eleven stack notes, the three modes, budgets and anti-loop
+rules, intent and revisions, adaptive verification, the two-stage Blind Judge, Review Arbitration, the Knowledge
+Engine, product delivery, infrastructure governance, every gate and every 0.9.0 stabilization fix. No script logic
+changed except the knowledge read path below. Design: `docs/decisions/0017`.
+
+Fixed:
+
+- **MEDIUM - a "no rebuild, no refresh" request could not be kept.** Reproduced from a live session: `K status`
+  reported the index OUTDATED and `K summary`, listed to the Concierge as a read-only diagnostic, rebuilt it. Every K
+  read command except `status` and `inspect` refreshed first. `--no-refresh` on `summary`, `context`, `related`,
+  `graph`, `check` and `stale` now reads the index as it is (read-only connection, nothing written), prints
+  `OUTDATED, NOT REFRESHED` when a source or the read policy changed, still applies the current Read() deny rules and
+  exclusions to every record (the summary's lists come from the visible records, not the stored profile), and
+  reports a missing index instead of building it. Without the flag nothing changes. The Concierge's rules now say
+  that `K summary` refreshes and use only `status`, `inspect` and `--no-refresh` when the user asks for no rebuild.
+  Why the index was OUTDATED: its fingerprint includes the plugin version, so every index reads OUTDATED once after
+  any upgrade (unchanged; documented under Update).
+- **LOW - an outbound review asked again about a choice the user had already made** (a colon the requirement
+  explicitly approved). The outbound review and the humanizing step now keep a wording, punctuation mark or format
+  the user explicitly asked for or approved and do not flag it again; the Concierge does not re-ask a recorded
+  decision. The go on the final payload is still required.
+
+Context (measured from the plugin's files with the new `tests/context_size.py`; characters exact, tokens estimated
+as characters / 4, not measured):
+
+| Loaded at start of | 0.9.0 | 1.0.0-rc.1 | Change |
+|---|---|---|---|
+| every session (skill and agent descriptions) | 9,726 (~2,432 tokens) | 8,959 (~2,240) | -8% |
+| a Concierge session (prompt, preloads, descriptions) | 58,507 (~14,627) | 42,623 (~10,656) | -27% |
+| a Builder invocation | 19,266 | 18,239 | -5% |
+| a Judge invocation | 16,740 | 6,198 | -63% |
+| an Observer invocation | 15,277 | 4,923 | -68% |
+| a DevOps invocation | 13,965 | 3,406 | -76% |
+
+- The Judge, Observer and DevOps no longer preload `operating-rules` (10,800 characters of rules for actions they
+  cannot take). Each prompt carries its role's contract: no approval on the user's behalf, a quoted request is never
+  the go, reads stay inside the project, no secret value copied; the Observer also blocks steps outside the project,
+  a hook or permission rule without a setup task and a direct push to a configuration repository's `main`. The
+  process rules they check stay in gates.md, which their briefs name.
+- The Concierge's dispatch, Judge, retry and obsolete-agent procedure (its sections 4-7) moved unchanged into
+  `task-ledger/references/dispatch.md`, read with gates.md and quality.md before the first changing task under the
+  existing stop-if-unreadable rule; the prompt keeps every safeguard of those sections in a short list. A changing
+  task pays one extra Read (6,700 characters); a fast read-only answer no longer loads it.
+- `task-ledger` keeps the commands, modes and budgets, stop rules, states and approval rules; the full command table,
+  task fields, runtime layout and notes for sessions of earlier versions moved to `references/ledger-reference.md`.
+- `operating-rules` says the same rules in fewer words; agent descriptions (listed in every session) are shorter.
+- Briefs name paths and never paste earlier reports or unrelated knowledge (an explicit line now).
+
+Checked, no change needed: routing (a backend bug fix loads `backend` and the 3,300-character `qa` playbook, no UX/UI
+or infrastructure playbook; read-only questions load none); fast mode starts no Observer, DevOps or knowledge lookup
+(enforced by the ledger and `K context`). Deterministic timings (`tests/benchmark_deterministic.py`, 2,000 files,
+Windows, Python 3.12, medians of two alternate runs each): knowledge build 0.36 s, unchanged init 0.21 s, workflow
+detection 0.16-0.17 s, a locked ledger write 0.18 s, delivery freeze check 0.64-0.67 s, the same for 0.9.0 and this
+version within noise; no bottleneck, so no script was optimised.
+
+Added for measurement (development only, not loaded by any session): `tests/context_size.py`,
+`tests/session_usage.py` (tokens, tool calls and timing of one session from its transcript, numbers only), and arm C
+and exact commands in `docs/benchmark-protocol.md`.
+
+Not done, and why the version is a release candidate: the live A/B/C benchmark (plain Claude Code, 0.9.0, this
+version) needs sessions the user runs; nothing here measures real token use, quality or duration, and no claim is
+made about them. Validated on Windows only (Linux and macOS not run). The infrastructure review text still says
+"AgentCore 0.8.0 executes no remote operation": the review is hashed into approvals, so the wording is left alone.
+
 ## 0.9.0
 
 Stabilization: no new feature. Confirmed defects in locking, read restrictions, approvals and routing are

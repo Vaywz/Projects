@@ -1204,8 +1204,8 @@ def sentinel(reg, op, entries=None):
                 problems.append("task %s is bound to %s, not %s" % (lg["task"], bound or "no target", rec["id"]))
             if lg["status"] in ("done", "cancelled", "stopped"):
                 problems.append("task %s is %s" % (lg["task"], lg["status"]))
-            if lg["mode"] == "fast":
-                problems.append("fast mode carries no infrastructure work")
+            if lg["mode"] in ("fast", "light"):
+                problems.append("%s mode carries no infrastructure work" % lg["mode"])
             if env in GUARDED and kind_of(op) == "change" and lg["mode"] != "strict":
                 problems.append("a change in %s needs strict mode (now %s)" % (env, lg["mode"]))
             add("scope", "FAIL" if problems else "PASS", "; ".join(problems) or "task %s, revision %s, mode %s" % (
@@ -1257,9 +1257,9 @@ def cmd_propose(text, ledger, tid):
             if not (ledger and tid):
                 raise Refused("REFUSED: give both --ledger and --task, or neither")
             lg = ledger_info(ledger, tid)
-            if lg["mode"] == "fast":
-                raise Refused("REFUSED: fast mode carries no infrastructure work; set mode strict (or standard for "
-                              "local and development work)")
+            if lg["mode"] in ("fast", "light"):
+                raise Refused("REFUSED: %s mode carries no infrastructure work; set mode strict (or standard for "
+                              "local and development work)" % lg["mode"])
             if (lg.get("infra") or {}).get("target") != op["target"]:
                 raise Refused("REFUSED: task %s is bound to %s (add-task --infra); this operation targets %s, outside "
                               "the task's scope" % (tid, (lg.get("infra") or {}).get("target") or "no target",
@@ -1838,9 +1838,9 @@ def cmd_where():
 
 def ledger_binding(rid, mode):
     """For tasks.py add-task --infra REC: the binding to record, or Refused."""
-    if mode == "fast":
-        raise Refused("REFUSED: fast mode loads no infrastructure context; an infrastructure task needs mode standard "
-                      "(local, development, testing) or strict")
+    if mode in ("fast", "light"):
+        raise Refused("REFUSED: %s mode loads no infrastructure context; an infrastructure task needs mode standard "
+                      "(local, development, testing) or strict" % mode)
     reg = load_registry()
     rec = find_record(reg, rid)
     if rec.get("retired"):

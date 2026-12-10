@@ -85,7 +85,11 @@ Read it as the recipient, using the profile from step 1 ([audiences.md](referenc
 
 Fix what has one right answer (a typo, a stray path, a leftover TODO, metadata you can strip) and show
 each fix. Flag for the user what is a judgment about their relationships or business: may this client
-be named, is this tone right for this person, should this file go at all. For git, fix unpushed
+be named, is this tone right for this person, should this file go at all. What the user already decided
+explicitly (their words in this conversation, a recorded requirement or decision: a wording, a
+punctuation mark, a format, a recipient) is kept as they decided and not flagged again; mention it as
+"kept as you asked" only where it matters, and flag it only when it creates a leak or a risk they could
+not have known. That never replaces the go on the final payload. For git, fix unpushed
 history by new commits or by rewriting only unpushed commits; never force-push shared history without
 the user. After any fix, gather the evidence again.
 

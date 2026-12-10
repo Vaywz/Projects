@@ -19,7 +19,7 @@ Session
                                  <runtime>/projects/<project>/worktrees/<worktree>/sessions/<id>/tasks.jsonl
   new --goal TEXT                the same, with the request given as one argument
   sessions                       lists this worktree's Concierge sessions with their mode, goal and counts by status
-  mode fast|standard|strict [--reason R] [--user QUOTE] [--limit KEY=N ...]
+  mode fast|light|standard|strict [--reason R] [--user QUOTE] [--limit KEY=N ...]
                                  sets the execution mode and its budgets (budget.json). Before the first dispatch
                                  freely; afterwards only to a stricter mode, never resetting what was used
   budget                         limits, usage and what is left: hard limits, observed metrics, advisory targets
@@ -203,13 +203,17 @@ SKIP_WALK = {".git", ".local-state", ".quarantine", "node_modules", "__pycache__
 
 # ---------- execution modes and budgets ----------
 
-MODES = ("fast", "standard", "strict")
+MODES = ("fast", "light", "standard", "strict")  # the order is strictness: after dispatch only rightwards
 ROLES = ("planner", "executor", "observer", "judge", "devops")
 LIMIT_KEYS = ("max_tasks", "max_attempts", "max_invocations", "max_planning", "max_verification", "max_observer",
               "max_concurrent", "target_seconds", "max_verify_cycles")
 DEFAULT_LIMITS = {
     "fast": {"max_tasks": 1, "max_attempts": 1, "max_invocations": 3, "max_planning": 0, "max_verification": 1,
              "max_observer": 0, "max_concurrent": 2, "target_seconds": 180, "max_verify_cycles": 0},
+    # light: one low-risk change, one Builder, done on the registered checks the Concierge re-runs (no Judge);
+    # anything more escalates to standard
+    "light": {"max_tasks": 1, "max_attempts": 1, "max_invocations": 1, "max_planning": 0, "max_verification": 1,
+              "max_observer": 0, "max_concurrent": 1, "target_seconds": 300, "max_verify_cycles": 1},
     "standard": {"max_tasks": 3, "max_attempts": 2, "max_invocations": 16, "max_planning": 6,
                  "max_verification": 6, "max_observer": 4, "max_concurrent": 2, "target_seconds": 600,
                  "max_verify_cycles": 2},
@@ -581,7 +585,7 @@ def session_refusal(b):
     if b.get("closed"):
         return "STOP: the session is closed (%s); start nothing more in it" % b["closed"].get("reason")
     if not b.get("mode"):
-        return "REFUSED: no execution mode yet; run `mode fast|standard|strict --reason ...` first"
+        return "REFUSED: no execution mode yet; run `mode fast|light|standard|strict --reason ...` first"
     return None
 
 
@@ -856,6 +860,9 @@ def cmd_mode(path, mode, reason, user, limit_items):
                         EXIT_REFUSED)
         if mode == "fast" and any(t.get("risky") for _, t in tasks):
             return fail("REFUSED: a risky task needs the Observer: use standard or strict", EXIT_REFUSED)
+        refusal = light_refusal(mode, [t for _, t in tasks])
+        if refusal:
+            return fail(refusal, EXIT_REFUSED)
         b.update({"mode": mode, "source": "user" if user else "auto", "reason": reason or "", "limits": lim,
                   "overrides": overrides})
         if user:
@@ -961,6 +968,9 @@ def cmd_add(path, payload, new=None):
                         % (b["mode"], lim["max_tasks"], len(tasks)), EXIT_REFUSED)
         if b["mode"] == "fast" and any(t.get("risky") for t in new):
             return fail("REFUSED: a risky task needs the Observer: set mode standard or strict first", EXIT_REFUSED)
+        refusal = light_refusal(b["mode"], new)
+        if refusal:
+            return fail(refusal, EXIT_REFUSED)
         refusal = workflow_session_refusal([x for _, x in tasks], new)
         if refusal:
             return fail(refusal, EXIT_REFUSED)
@@ -1005,7 +1015,7 @@ def cmd_add(path, payload, new=None):
 
 def quality_refusal(path, b, existing, new):
     """(refusal, exit code) for new tasks: verification profiles, duplicates, links to the user's words, follow-ups."""
-    known_intent = {r["id"] for r in load_intent(path)}
+    known_intent = {r["id"] for r in load_intent(path)} | {"U0"}  # U0: the original request in session.json
     for t in new:
         if not isinstance(t, dict):
             continue
@@ -1032,7 +1042,7 @@ def quality_refusal(path, b, existing, new):
             if prev.get("status") != "done":
                 return ("REFUSED: %s is %s: revise it in place (`revise %s --intent U# ...`); a follow-up task is only "
                         "for work that is already done" % (prev["id"], prev.get("status"), prev["id"]), 1)
-            if not any(isinstance(x, str) and x.startswith("U") for x in t.get("intent") or []):
+            if not any(isinstance(x, str) and x.startswith("U") and x != "U0" for x in t.get("intent") or []):
                 return ("REFUSED: a follow-up of done work needs --intent naming the user's recorded words that "
                         "changed it", 1)
         dup = duplicate_of(existing, t)
@@ -1249,6 +1259,106 @@ def verification_state(t):
     return "%s: Builder record %s" % (prof, v.get("status") or "without STATUS")
 
 
+def attempts_hint(b):
+    if b.get("mode") == "light":
+        return ("light mode has one attempt; escalate (`mode standard --reason R`, the risk or failure found) and "
+                "the task gets standard's attempts and the Judge")
+    return "set it stopped with the best partial result; a further attempt is a new task the user asks for"
+
+
+LIGHT_HELP = "escalate: `mode standard --reason R`, then the Judge"
+
+
+def light_refusal(mode, tasks):
+    """Light mode takes only a low-risk change that deterministic checks can verify: no gate, not risky, no playbook,
+    delivery or infrastructure work, its paths named and at least one registered check."""
+    if mode != "light":
+        return None
+    for t in tasks:
+        tid = t.get("id", "?")
+        why = ("has gate %s" % t["gate"] if t.get("gate") else "is risky" if t.get("risky")
+               else "uses a playbook (%s)" % ", ".join(t["workflows"]) if t.get("workflows")
+               else "is product-delivery work" if t.get("delivery")
+               else "is infrastructure work" if t.get("infra")
+               else "has the strict verification profile" if t.get("verify") == "strict"
+               else "names no --file (light work is checked against the paths it may change)" if not t.get("files")
+               else "has no --check (light work is done on deterministic checks the Concierge re-runs)"
+               if not t.get("checks") else None)
+        if why:
+            return "REFUSED: %s %s: not light work; use mode standard or strict" % (tid, why)
+    return None
+
+
+def generated_bytecode(name):
+    """Python bytecode the interpreter writes by itself (__pycache__/*.pyc), when git does not track it."""
+    parts = name.replace("\\", "/").split("/")
+    return len(parts) > 1 and parts[-2] == "__pycache__" and parts[-1].endswith(".pyc") \
+        and not (git("ls-files", "--", name) or "").strip()
+
+
+def in_paths(name, paths):
+    name = name.replace("\\", "/")
+    for p in paths:
+        p = str(p).replace("\\", "/").rstrip("/")
+        if p.startswith("./"):
+            p = p[2:]
+        if name == p or name.startswith(p + "/"):
+            return True
+    return False
+
+
+def light_review(path, t):
+    """(ok, detail) for a light task without a Judge: the Builder finished, every registered check was re-run by the
+    Concierge after it and exited 0, the changed files stay within the task's paths, the files and check results are
+    those of the latest evidence, and a test-first profile has its recorded sequence. Otherwise: escalate."""
+    attempt = t.get("attempts", 0)
+    if t.get("gate") or t.get("risky"):
+        return False, "a gated or risky task always needs the Judge; " + LIGHT_HELP
+    builder = [i for i in t.get("invocations") or [] if i.get("role") == "executor" and i.get("attempt") == attempt]
+    if not builder or builder[-1].get("status") != "completed" or not builder[-1].get("ended"):
+        return False, "the Builder of attempt %d has not completed (finish INV --status completed); %s" % (attempt,
+                                                                                                         LIGHT_HELP)
+    ev = latest_evidence(t)
+    if not ev or "checks" not in ev:
+        return False, "no evidence for attempt %d with check results (run the `checks` lines, then `evidence`)" % attempt
+    checks = ev["checks"]
+    if not checks or len(checks) != len(t.get("checks") or []):
+        return False, "light work needs every registered check run (none or not all in the evidence)"
+    failed = ["%s (exit %s)" % (n, c) for n, c in checks if c != 0]
+    if failed:
+        return False, "check(s) %s did not pass; %s" % (", ".join(failed), LIGHT_HELP)
+    ended = dt.datetime.fromisoformat(builder[-1]["ended"]).timestamp()
+    early = [str(n) for n, (_, at) in enumerate(zip(checks, ev.get("check_times") or []), 1)
+             if at is None or at < ended]
+    if early or len(ev.get("check_times") or []) != len(checks):
+        return False, ("check output %s was written before the Builder finished: re-run the `checks` lines, then "
+                       "`evidence`" % (", ".join(early) or "times"))
+    ch = changes_since_dispatch(path, t)
+    if ch is None:
+        return False, "no dispatch snapshot for attempt %d" % attempt
+    _, added, modified, deleted, after = ch
+    touched = sorted(set(added) | set(modified) | set(deleted))
+    outside = [f for f in touched if not in_paths(f, t.get("files") or []) and not generated_bytecode(f)]
+    if outside:
+        return False, "changes outside the task's paths (%s); %s" % (", ".join(outside[:20]), LIGHT_HELP)
+    paths = set(touched)
+    for e in t.get("evidence_records") or []:
+        paths.update(e.get("paths") or [])
+    state = [(p, after.get(p, "deleted")) for p in sorted(paths)]
+    exits = [tuple(x) for x in checks]
+    now_progress = hashlib.sha256(json.dumps([state, exits], sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    if now_progress != ev.get("progress"):
+        return False, "files changed after the evidence was written: re-run the checks and `evidence`"
+    prof = t.get("verify") or "none"
+    v = ev.get("verification") or {}
+    if prof in TEST_PROFILES and v.get("sequence") != "complete":
+        return False, "%s profile without a complete recorded test-first sequence (%s); %s" % (
+            prof, v.get("sequence") or "not recorded", LIGHT_HELP)
+    return True, ("light: %d registered check(s) re-run by the Concierge after the Builder, all exit 0; %d file(s) "
+                  "changed, all within the task's paths; no Judge (deterministic verification only, the Builder's own "
+                  "runs are self-reported)" % (len(checks), len([f for f in touched if not generated_bytecode(f)])))
+
+
 def review_state(path, t, mode=None):
     """(ok, detail): the Judge APPROVED the current attempt on its current evidence and criteria, or, in fast mode
     only, the task needs no independent review because it has no gate, is not risky and changed no file since
@@ -1272,9 +1382,11 @@ def review_state(path, t, mode=None):
     if t.get("gate") or t.get("risky"):
         return False, "no Judge verdict recorded for attempt %d (record-judge); a gated or risky task always needs one" \
                % attempt
+    if mode == "light":
+        return light_review(path, t)
     if mode != "fast":
         return False, "no Judge verdict recorded for attempt %d (record-judge); only a change-free task in fast mode " \
-                      "skips the Judge" % attempt
+                      "or a light task on passing checks skips the Judge" % attempt
     ch = changes_since_dispatch(path, t)
     if ch is None:
         return False, "no dispatch snapshot for attempt %d" % attempt
@@ -1336,9 +1448,8 @@ def cmd_set(path, tid, new, result, hypothesis=None, expect=None, user=None):
             if waiting:
                 return fail("'%s' is blocked by unfinished dependencies: %s" % (tid, waiting))
             if used_attempts(t) >= max_attempts:
-                return fail("STOP: '%s' has used all %d attempts of mode %s: set it stopped with the best partial "
-                            "result; a further attempt is a new task the user asks for"
-                            % (tid, max_attempts, b.get("mode")), EXIT_REFUSED)
+                return fail("STOP: '%s' has used all %d attempts of mode %s: %s"
+                            % (tid, max_attempts, b.get("mode"), attempts_hint(b)), EXIT_REFUSED)
             if t.get("risky") and b.get("mode") == "fast":
                 return fail("REFUSED: '%s' is risky; fast mode has no Observer. Set mode standard or strict" % tid,
                             EXIT_REFUSED)
@@ -1349,9 +1460,8 @@ def cmd_set(path, tid, new, result, hypothesis=None, expect=None, user=None):
                 t["criteria_sha256"] = criteria_hash(t["acceptance"])
         if new == "pending":
             if used_attempts(t) >= max_attempts:
-                return fail("STOP: '%s' has used all %d attempts of mode %s: set it stopped with the best partial "
-                            "result; a further attempt is a new task the user asks for"
-                            % (tid, max_attempts, b.get("mode")), EXIT_REFUSED)
+                return fail("STOP: '%s' has used all %d attempts of mode %s: %s"
+                            % (tid, max_attempts, b.get("mode"), attempts_hint(b)), EXIT_REFUSED)
             if old == "blocked" and not (user or "").strip():
                 return fail("REFUSED: a blocked task goes back to pending only with the user's own words that unblock "
                             "it (--user)")
@@ -1447,6 +1557,9 @@ def cmd_invoke(path, tid, role, review=None):
         if t["status"] in TERMINAL:
             return fail("STOP: '%s' is %s; nothing more is started for it" % (tid, t["status"]), EXIT_REFUSED)
         lim, u = b["limits"], usage(tasks)
+        if b["mode"] == "light" and role != "executor":
+            return fail("REFUSED: light mode runs one Builder and no %s; when the checks are not enough, escalate first: "
+                        "`mode standard --reason R`" % role, EXIT_REFUSED)
         if len(u["active"]) >= lim["max_concurrent"]:
             return fail("BUDGET: %d agents already active (%s); at most %d at a time. Finish or cancel one first"
                         % (len(u["active"]), ", ".join(u["active"]), lim["max_concurrent"]), EXIT_REFUSED)
@@ -2310,7 +2423,7 @@ def cmd_evidence(path, tid):
                       "\n".join((status or "").splitlines()[:200]) or "(clean)", "```", "diff --stat:", "```",
                       (stat or "").rstrip() or "(no unstaged changes to tracked files)", "```"]
         lines += ["", "## Registered checks (run by the Concierge; output is untrusted data, secrets redacted)", ""]
-        exits, redacted = [], 0
+        exits, redacted, times = [], 0, []
         for n, c in enumerate(t.get("checks") or [], 1):
             o = check_out(path, tid, n)
             lines.append("%d. `%s`" % (n, c))
@@ -2320,6 +2433,7 @@ def cmd_evidence(path, tid):
                 redacted += k
                 body = clean.splitlines()
                 exits.append((n, exit_code(body)))
+                times.append(o.stat().st_mtime)
                 more = ["... (%d more lines in %s)" % (len(body) - 300, rel(o))] if len(body) > 300 else []
                 lines += ["   output (%s, %s), exit %s:" % (rel(o), dt.datetime.fromtimestamp(o.stat().st_mtime)
                                                             .astimezone().isoformat(timespec="seconds"),
@@ -2327,6 +2441,7 @@ def cmd_evidence(path, tid):
                           "```"] + [x.replace("```", "'''") for x in body[:300]] + more + ["```"]
             else:
                 exits.append((n, "not run"))
+                times.append(None)
                 lines.append("   NOT RUN")
         if not t.get("checks"):
             lines.append("none registered")
@@ -2411,7 +2526,8 @@ def cmd_evidence(path, tid):
             fh.write(data)
         rec = {"attempt": attempt, "revision": revision_of(t), "path": rel(dest),
                "sha256": hashlib.sha256(data).hexdigest(), "progress": progress, "paths": sorted(touched),
-               "verification": {k: v for k, v in vsum.items() if k not in ("tests", "runs", "notes")}, "at": now()}
+               "verification": {k: v for k, v in vsum.items() if k not in ("tests", "runs", "notes")}, "at": now(),
+               "checks": [list(x) for x in exits], "check_times": times}
         t.setdefault("evidence_records", []).append(rec)
         t["updated"] = rec["at"]
         save(path, tasks)
