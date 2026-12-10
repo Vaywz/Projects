@@ -1,6 +1,6 @@
 # AgentCore
 
-AgentCore (`agent-core`, version 0.8.0) is HITEXIS's Claude Code plugin for any project: a review
+AgentCore (`agent-core`, version 0.9.0) is HITEXIS's Claude Code plugin for any project: a review
 before anything leaves the machine, vetting before anything comes in, one process for changing skills
 and instructions (with controlled project learning), instructions instead of hooks, pull requests only
 for Claude configuration repositories, the opt-in Concierge pipeline, in which every task is planned
@@ -17,7 +17,9 @@ UI, use cases, QA, delivery evidence and an optional demo freeze, in the smalles
 without loading any of it for simple work. Since 0.8.0 it governs infrastructure work: registered
 servers and environments without secrets, typed operations validated deny-by-default, approvals bound to
 the exact reviewed operation and observed state, a hash-chained journal and drift reports, with no
-remote execution (operations are planned, simulated and handed over).
+remote execution (operations are planned, simulated and handed over). 0.9.0 is a stabilization release:
+ownership-safe locks, link- and spelling-safe read restrictions, single-use and expiring gate approvals,
+full-content hashing and tighter routing, with no new feature (CHANGELOG, `docs/decisions/0016`).
 
 AgentCore was previously distributed as `hitexis-hive-mind` from the marketplace `hitexis`. To move
 an existing installation, see [Upgrading from hitexis-hive-mind](#upgrading-from-hitexis-hive-mind).
@@ -34,7 +36,7 @@ What changed: [CHANGELOG.md](CHANGELOG.md).
 ## Layout
 
 ```
-.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.8.0)
+.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 0.9.0)
 .claude-plugin/marketplace.json     marketplace "agent-core", listing this folder as its plugin
 .gitattributes                      LF line endings in the repository, for every OS
 agents/                             concierge, devops, executor, judge, observer
@@ -310,7 +312,7 @@ For work on servers, deployments, backups, certificates and environments
 (`python3 -I -B "[plugin folder]/lib/agentcore_infra.py"`), keeps facts in the runtime directory per
 project, and an optional read-only `devops` agent drafts records and plans.
 
-**AgentCore executes nothing on a server.** No remote executor exists in 0.8.0: an operation is
+**AgentCore executes nothing on a server.** No remote executor exists in 0.9.0: an operation is
 proposed, checked, simulated (a dry run that runs nothing) and, after your approval, handed over for a
 person or a separately approved system to run. The only operation it runs is `config-metadata`, which
 hashes a project file locally. Without a restricted executor it fails safe: `I run` is denied.
@@ -576,6 +578,19 @@ claude plugin update agent-core@agent-core
 Then restart Claude Code (running sessions keep the old version). For a local-copy marketplace,
 replace the folder's contents with the new version first. Runtime state in the AgentCore runtime
 directory and every project's own `CLAUDE.md` and `.claude/` are kept across updates.
+
+From 0.8.0 to 0.9.0: nothing to migrate and nothing is created in your projects; no record in the
+runtime directory is rewritten or deleted. Upgrade procedure: finish or close every Claude Code
+session that runs AgentCore 0.8.0 (Concierge sessions included), update, then start new sessions.
+0.9.0 waits for a lock a running 0.8.0 command holds, and 0.8.0 waits for 0.9.0's, but 0.8.0 still
+takes any lock it sees older than 120 seconds, so the two versions must not run side by side. An
+outbound or inbound go recorded by 0.8.0 is used once through `T verify-go ID --send` and expires 24
+hours after it was given. Mixed-version locking is only partly compatible, which is why every older
+session must be closed first. Files over 50 MB recorded by 0.8.0 as size and time are hashed in full now,
+so such a file shows as changed once. A knowledge index built by 0.8.0 keeps working; records whose
+source is now excluded or Read-denied are hidden when read and dropped at the next refresh. A
+delivery version that 0.8.0 recorded but did not approve needs `D show DID STAGE` once more before
+`D approve`.
 
 From 0.7.0 to 0.8.0: nothing to migrate and nothing is created in your projects; no file in the
 runtime directory is rewritten. Open Concierge sessions continue (their tasks have no `infra` field).

@@ -64,9 +64,11 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]  # <plugin>/lib/agentcore_runtime.py
@@ -299,21 +301,269 @@ def _mkdir_private(path):
     return path
 
 
+def _unlink_quietly(path):
+    try:
+        os.unlink(str(path))
+    except OSError:
+        pass
+
+
+def _temp_beside(path, prefix, suffix):
+    """Write-ready temporary file in the target's folder, so that os.replace stays on one file system."""
+    return tempfile.mkstemp(dir=str(Path(path).parent), prefix=prefix, suffix=suffix)
+
+
+def atomic_write(path, text, prefix=".tmp-", suffix=".tmp", retries=20):
+    """Replace a file atomically: readers see the old or the new content, never half of it. The content is flushed
+    to disk before the swap, so a crash or power loss leaves the old file or the complete new one. The temporary
+    file is removed when anything fails. Windows: a reader holding the file open for a moment is waited out."""
+    path = Path(path)
+    fd, tmp = _temp_beside(path, prefix, suffix)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for i in range(retries):
+            try:
+                os.replace(tmp, str(path))
+                return
+            except PermissionError:
+                time.sleep(0.05 * (i + 1))
+        os.replace(tmp, str(path))
+    except BaseException:
+        _unlink_quietly(tmp)
+        raise
+
+
 def write_json_once(path, data):
     """Write a JSON file atomically unless it exists (identity records never change)."""
     path = Path(path)
     if path.exists():
         return
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".json")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    fd, tmp = _temp_beside(path, ".tmp-", ".json")
     try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         os.replace(tmp, path) if not path.exists() else os.unlink(tmp)
     except OSError:
+        _unlink_quietly(tmp)
+
+
+# ---------- walking and hashing project files ----------
+
+_REPARSE_MOUNT_POINT = 0xA0000003  # a Windows directory junction (stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def is_link(entry):
+    """A directory entry (os.DirEntry) or path that leads elsewhere: a symbolic link or a Windows junction."""
+    try:
+        if isinstance(entry, os.DirEntry):
+            if entry.is_symlink():
+                return True
+            st = entry.stat(follow_symlinks=False)
+        else:
+            st = os.lstat(str(entry))
+            if stat.S_ISLNK(st.st_mode):
+                return True
+        return os.name == "nt" and getattr(st, "st_reparse_tag", 0) == _REPARSE_MOUNT_POINT
+    except OSError:
+        return True
+
+
+def walk_files(folder, skip_dir=None, limit=None):
+    """Regular files under a folder as sorted (relative posix path, Path) pairs, without ever following a symbolic
+    link or a Windows junction (neither is listed nor entered). skip_dir(relative path, name) prunes a folder.
+    Stops after `limit` files when given."""
+    folder = Path(folder)
+    out, stack = [], [(folder, "")]
+    while stack:
+        d, rel = stack.pop()
         try:
-            os.unlink(tmp)
+            entries = sorted(os.scandir(str(d)), key=lambda e: e.name)
+        except OSError:
+            continue
+        for e in entries:
+            if is_link(e):
+                continue
+            erel = (rel + "/" if rel else "") + e.name
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if not (skip_dir and skip_dir(erel, e.name)):
+                        stack.append((Path(e.path), erel))
+                elif e.is_file(follow_symlinks=False):
+                    out.append((erel, Path(e.path)))
+            except OSError:
+                continue
+            if limit is not None and len(out) > limit:
+                return sorted(out)
+    return sorted(out)
+
+
+def through_link(root, rel, cache=None):
+    """Whether a project-relative path is, or lies under, a symbolic link or a Windows junction (lstat per folder,
+    remembered in `cache` across calls)."""
+    cache = {} if cache is None else cache
+    parts = [x for x in str(rel).split("/") if x]
+    for n in range(1, len(parts) + 1):
+        sub = "/".join(parts[:n])
+        if sub not in cache:
+            cache[sub] = is_link(Path(root) / sub)
+        if cache[sub]:
+            return True
+    return False
+
+
+def file_sha256(path, chunk=1024 * 1024):
+    """sha256 of a file's whole content (a large file is hashed in full, never judged by size and time). A small file
+    is read in one call; a large one through one reused buffer, so memory stays bounded."""
+    h = hashlib.sha256()
+    with open(str(path), "rb", buffering=0) as fh:
+        if os.fstat(fh.fileno()).st_size <= chunk:
+            data = fh.read()
+            while data:
+                h.update(data)
+                data = fh.read()  # a file that grew since fstat: read the rest
+            return h.hexdigest()
+        buf = bytearray(chunk)
+        view = memoryview(buf)
+        n = fh.readinto(buf)
+        while n:
+            h.update(view[:n])
+            n = fh.readinto(buf)
+    return h.hexdigest()
+
+
+NOTE = "agentcore-lock "  # first bytes of a lock file this version holds (0.8.0 wrote only a pid)
+LEGACY_STALE = 120.0  # 0.8.0 took a lock file younger than this as held
+
+
+class LockTimeout(TimeoutError):
+    """Another running process holds the lock for longer than this caller waits."""
+
+
+# Windows locks one byte far beyond the holder note, so that a waiter can still read who holds the lock.
+_WIN_LOCK_OFFSET = 1 << 30
+
+
+class FileLock:
+    """An exclusive, ownership-safe lock between processes, held through the operating system (fcntl.flock on POSIX,
+    msvcrt.locking on Windows) on a lock file next to the state it protects.
+
+    The lock belongs to the process that holds it for as long as it runs: it is never broken by age, so a slow writer
+    cannot lose it while it is still writing, and the operating system releases it when the holder exits or crashes,
+    so an abandoned lock never needs a timeout. The lock file is removed on release when nobody else has it open;
+    a waiter that locked a file that was meanwhile removed or replaced retries on the current one. A lock file left
+    by an earlier AgentCore version (which used create-exclusive files broken after 120 seconds) is simply reused.
+    Needs a local file system (advisory locks on network shares are not reliable)."""
+
+    def __init__(self, path, wait=20.0, what="the state"):
+        self.path, self.wait, self.what = str(path), wait, what
+        self.fd = None
+
+    @staticmethod
+    def _try(fd):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _unlock(fd):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             pass
+
+    def holder(self):
+        try:
+            with open(self.path, "rb") as fh:
+                line = fh.read(200).decode("utf-8", "replace").split("\n")[0].strip()
+        except OSError:
+            return ""
+        return line[len(NOTE):] if line.startswith(NOTE) else line
+
+    @staticmethod
+    def _legacy_holder(fd):
+        """Whether the lock file looks held by AgentCore 0.8.0: 0.8.0 created it exclusively, wrote its pid without
+        this version's mark, and took any such file younger than LEGACY_STALE seconds as held. Same rule here."""
+        try:
+            age = time.time() - os.fstat(fd).st_mtime
+            os.lseek(fd, 0, os.SEEK_SET)
+            head = os.read(fd, len(NOTE))
+        except OSError:
+            return False
+        return age < LEGACY_STALE and head != NOTE.encode()
+
+    def __enter__(self):
+        deadline = time.monotonic() + self.wait
+        legacy = False
+        while True:
+            try:  # created here: nobody else's; otherwise open the existing file (never re-create a removed one)
+                fd, created = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), True
+            except FileExistsError:
+                try:
+                    fd, created = os.open(self.path, os.O_RDWR), False
+                except FileNotFoundError:
+                    continue
+            if self._try(fd):
+                try:
+                    same = os.path.samestat(os.fstat(fd), os.stat(self.path))
+                except OSError:
+                    same = False
+                legacy = same and not created and self._legacy_holder(fd)
+                if same and not legacy:
+                    self.fd = fd
+                    try:  # this version's mark, and who holds it, for the message a waiter shows
+                        note = ("%s%d %s\n" % (NOTE, os.getpid(), now())).encode()
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        os.write(fd, note)
+                        os.truncate(fd, len(note))
+                    except OSError:
+                        pass
+                    return self
+                self._unlock(fd)  # a file removed or replaced meanwhile, or one a 0.8.0 process holds: try again
+                os.close(fd)
+                if not legacy:
+                    continue
+            else:
+                os.close(fd)
+            if time.monotonic() > deadline:
+                held = self.holder()
+                if legacy:
+                    raise LockTimeout("%s is locked by an earlier AgentCore version (0.8.0) still running (%s); close "
+                                      "every older AgentCore session, then try again; nothing was changed"
+                                      % (self.what, self.path))
+                raise LockTimeout("%s is locked by another running AgentCore command (%s)%s; nothing was changed, "
+                                  "try again when it has finished" % (self.what, self.path,
+                                                                      ": pid and start " + held if held else ""))
+            time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
+        if os.name == "nt":  # an open file cannot be removed here: release, close, then remove if nobody opened it
+            self._unlock(fd)
+            os.close(fd)
+            _unlink_quietly(self.path)
+        else:  # remove while still holding it, so that a waiter on this file sees it is gone and retries
+            _unlink_quietly(self.path)
+            self._unlock(fd)
+            os.close(fd)
 
 
 def ensure_project_dir(folder, cwd=None):
@@ -545,6 +795,33 @@ def learn_list(include_closed=False, cwd=None):
 MAX_EXCLUDES = 50
 
 
+def project_access(cwd=None):
+    """The project's read policy (Read() deny rules of its settings, `K exclude`) as the scripts enforce it: the
+    Access object of specialized-workflows' workflows.py, or None when it cannot be loaded (callers then read nothing
+    of the project rather than everything)."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "agentcore_workflows", str(PLUGIN_ROOT / "skills" / "specialized-workflows" / "scripts" / "workflows.py"))
+        wf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wf)
+        root = identity(cwd)["worktree_path"]
+        return wf.Access(root, discovery_settings(root)["exclude"])
+    except Exception:  # noqa: BLE001 - fail closed
+        return None
+
+
+def visible_candidates(items, cwd=None):
+    """The candidates whose scope the project's read policy (Read() deny rules, `K exclude`) does not hide, and how
+    many it hides. The candidates stay recorded; a policy change never deletes them."""
+    items = list(items)
+    acc = project_access(cwd)
+    if acc is None:  # without the policy nothing is shown rather than everything
+        return [], len(items)
+    kept = [c for c in items if not (c.get("scope") and c["scope"] not in (".", "project") and acc.why(c["scope"]))]
+    return kept, len(items) - len(kept)
+
+
 def _config(path):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -677,8 +954,12 @@ def main(argv=None):
                 learn_mark(a.id, a.status, a.note)
                 print("learning candidate %s: %s" % (a.id, a.status))
             else:
-                print(json.dumps(sorted(learn_list(a.all).values(), key=lambda x: (-x["count"], x.get("first") or "")),
+                items, hidden = visible_candidates(learn_list(a.all).values())
+                print(json.dumps(sorted(items, key=lambda x: (-x["count"], x.get("first") or "")),
                                  ensure_ascii=False, indent=2))
+                if hidden:
+                    print("%d candidate(s) not shown: their scope is excluded or Read-denied in this project" % hidden,
+                          file=sys.stderr)
             return 0
         print(new_session(a.kind).as_posix())
         return 0

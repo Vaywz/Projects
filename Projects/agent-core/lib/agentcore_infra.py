@@ -46,8 +46,6 @@ import json
 import os
 import re
 import sys
-import tempfile
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -232,52 +230,26 @@ def ensure(folder):
     return rt.ensure_project_dir(folder)
 
 
-class Lock:
-    def __init__(self, wait=20.0, stale=120.0):
-        self.path = None
-        self.wait, self.stale = wait, stale
+class Lock(rt.FileLock):
+    """One writer per project registry at a time (rt.FileLock: held through the operating system, never broken by
+    age, so an active writer keeps it until it has finished; released by the operating system if it crashes)."""
+
+    def __init__(self, wait=20.0):
+        super().__init__(None, wait, "the infrastructure registry")
 
     def __enter__(self):
         ensure(base())
         self.path = str(base() / ".lock")
-        deadline = time.time() + self.wait
-        while True:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
-                return self
-            except FileExistsError:
-                try:
-                    if time.time() - os.path.getmtime(self.path) > self.stale:
-                        os.unlink(self.path)
-                        continue
-                except OSError:
-                    continue
-                if time.time() > deadline:
-                    raise Refused("the infrastructure registry is locked by another writer: %s" % self.path)
-                time.sleep(0.05)
-
-    def __exit__(self, *exc):
         try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+            return super().__enter__()
+        except rt.LockTimeout as e:
+            raise Refused(str(e))
 
 
 def atomic_write(path, text):
     path = Path(path)
     ensure(path.parent)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    for i in range(20):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            time.sleep(0.05 * (i + 1))
-    os.replace(tmp, path)
+    rt.atomic_write(path, text)
 
 
 def write_once(path, text):
@@ -305,8 +277,13 @@ def project_rel(path_text, what):
     if not text or text.startswith("/") or re.match(r"^[A-Za-z]:", text) or ".." in text.split("/") \
             or not re.match(r"^[A-Za-z0-9_./@+-]+$", text):
         raise Refused("REFUSED: %s %r is not a plain path relative to the project" % (what, path_text))
+    parts = text.split("/")
+    if any(part in ("", ".") or part.endswith((".", " ")) for part in parts):
+        raise Refused("REFUSED: %s %r is not in its plain form (no empty or '.' parts, no trailing dot)"
+                      % (what, path_text))
     acc = access()
-    why = "denied by a Read rule" if acc.everything else acc.why(text)
+    # the spelling as written, then where it really leads (links and junctions), before any byte is read
+    why = "denied by a Read rule" if acc.everything else acc.why_file(text)
     if why:
         raise Refused("REFUSED: %s %s is excluded or Read-denied in this project (%s); AgentCore does not read it"
                       % (what, text, why))
@@ -1385,9 +1362,21 @@ def cmd_approve(oid, go, sha):
         reg = load_registry()
         op = load_op(oid)
         entries = journal_entries()
-        shown = [e for e in op_events(oid, entries) if e["kind"] == "shown"]
+        evs = op_events(oid, entries)
+        shown = [e for e in evs if e["kind"] == "shown"]
         if not shown:
             raise Refused("REFUSED: the review was never shown; run `review %s` and wait for the user's reply" % oid)
+        earlier = [e for e in evs if e["kind"] == "approved"]
+        if earlier and earlier[-1]["seq"] > shown[-1]["seq"]:
+            raise Refused("REFUSED: the last showing of this review was already used by an approval; each approval "
+                          "needs the review shown again (`review %s`) and the user's reply to it" % oid)
+        shown_age = age_hours(shown[-1].get("at"))
+        if shown_age is None or shown_age > config()["max_approval_age_hours"]:
+            raise Refused("REFUSED: the review was shown more than %d hours ago; show it again (`review %s`)"
+                          % (config()["max_approval_age_hours"], oid))
+        if any(norm(e.get("go")) == norm(go) for e in earlier):
+            raise Refused("REFUSED: this go repeats an earlier approval of %s word for word; quote the user's reply to "
+                          "the review just shown" % oid)
         body_sha = sha_text(review_body(reg, op))
         if shown[-1]["review_sha256"] != body_sha:
             raise Refused("REFUSED: the operation's target, state, revision or review changed after it was shown; show "

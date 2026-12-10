@@ -55,8 +55,10 @@ Gated tasks (outbound, inbound)
                                  awaiting_go -> approved, only after show-review, with the shown payload
                                  hash prefix, unchanged payload and review, and words that are not the
                                  session goal (the original request is never the go)
-  verify-go ID                   GO VERIFIED (exit 0) only for an approved task whose payload and review
-                                 still match the approval; otherwise NO VALID GO (exit 1)
+  verify-go ID [--send]          GO VERIFIED (exit 0) only for an approved task whose payload and review
+                                 still match the approval; otherwise NO VALID GO (exit 1). --send (the
+                                 Executor, right before it sends or installs) also refuses a go older than
+                                 24 hours or already used, and records the use: one go, one send
 
 Observer and Judge
   record-observer ID --mode safety|loop
@@ -132,8 +134,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
-import time
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[3]  # <plugin>/skills/task-ledger/scripts/tasks.py
@@ -200,7 +200,6 @@ PENPOT_VARIANTS = ("design-to-code", "code-to-design", "audit")
 PENPOT_OPPOSITE = {"design-to-code": "code-to-design", "code-to-design": "design-to-code"}
 WORKFLOW_RE = re.compile(r"^(project:[A-Za-z0-9][A-Za-z0-9_.-]*|[a-z][a-z0-9-]*(:[a-z0-9-]+)?)$")
 SKIP_WALK = {".git", ".local-state", ".quarantine", "node_modules", "__pycache__", ".venv", "venv"}
-BIG = 50 * 1024 * 1024
 
 # ---------- execution modes and budgets ----------
 
@@ -273,37 +272,12 @@ def ensure_dir(folder):
 
 # ---------- storage and lock ----------
 
-class Lock:
-    """Exclusive lock file next to the ledger, so concurrent writers never lose each other's updates."""
+class Lock(rt.FileLock):
+    """Exclusive lock next to the ledger, so concurrent writers never lose each other's updates (see rt.FileLock:
+    held through the operating system, never broken by age, released when its process ends)."""
 
-    def __init__(self, ledger, wait=20.0, stale=120.0):
-        self.path = str(ledger) + ".lock"
-        self.wait, self.stale = wait, stale
-
-    def __enter__(self):
-        deadline = time.time() + self.wait
-        while True:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, ("%d %s\n" % (os.getpid(), now())).encode())
-                os.close(fd)
-                return self
-            except FileExistsError:
-                try:
-                    if time.time() - os.path.getmtime(self.path) > self.stale:
-                        os.unlink(self.path)
-                        continue
-                except OSError:
-                    continue
-                if time.time() > deadline:
-                    raise TimeoutError("ledger is locked by another writer: %s" % self.path)
-                time.sleep(0.05)
-
-    def __exit__(self, *exc):
-        try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+    def __init__(self, ledger, wait=20.0):
+        super().__init__(str(ledger) + ".lock", wait, "the ledger")
 
 
 def load(path):
@@ -329,16 +303,7 @@ def load(path):
 
 def atomic_write(path, text):
     ensure_dir(path.parent)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.stem + "-", suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    for i in range(20):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:  # Windows: a reader may hold the file open for a moment
-            time.sleep(0.05 * (i + 1))
-    os.replace(tmp, path)
+    rt.atomic_write(path, text, prefix="." + path.stem + "-", suffix=".tmp")
 
 
 def save(path, tasks):
@@ -715,10 +680,8 @@ def loop_stop_reason(t, hypothesis):
 # ---------- hashing and snapshots ----------
 
 def file_sha(p):
-    st = p.stat()
-    if st.st_size > BIG:
-        return "big:%d:%d" % (st.st_size, int(st.st_mtime))
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+    """sha256 of the whole content, whatever the size (0.8.0 judged files over 50 MB by size and time only)."""
+    return rt.file_sha256(p)
 
 
 def payload_hash(target):
@@ -730,8 +693,9 @@ def payload_hash(target):
     items = [(target.name, target)] if target.is_file() else \
         [(p.relative_to(target).as_posix(), p) for p in sorted(target.rglob("*"))]
     for name, p in items:
-        if p.is_symlink():
-            lines.append("symlink:%s  %s" % (os.readlink(p), name))
+        if p.is_symlink():  # bound to where it points and, for a file, to what it points at (that is what is sent)
+            target_sha = file_sha(p) if p.is_file() else "-"
+            lines.append("symlink:%s %s  %s" % (os.readlink(p), target_sha, name))
         elif p.is_file():
             lines.append("%s  %s" % (hashlib.sha256(p.read_bytes()).hexdigest(), name))
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest(), lines
@@ -745,26 +709,35 @@ def git(*args):
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
 
+RESTRICTED = "restricted:"  # a snapshot value for a file the read policy hides: size and time, not content
+
+
 def project_files(task):
     root = project_root()
     listed = git("ls-files", "-co", "--exclude-standard", "-z")
     if listed is not None:
         names = {x for x in listed.split("\0") if x}
     else:
-        names = set()
-        for dirpath, dirnames, files in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_WALK]
-            names.update((Path(dirpath) / f).relative_to(root).as_posix() for f in files)
+        names = {r for r, _ in rt.walk_files(root, lambda r, name: name in SKIP_WALK)}  # links never followed
     for f in task.get("files") or []:  # task paths count even when git ignores them
         p = resolve(f)
         if p.is_file():
             names.add(rel(p))
         elif p.is_dir():
-            names.update(rel(x) for x in p.rglob("*") if x.is_file())
-    snap = {}
+            names.update(rel(x) for _, x in rt.walk_files(p))
+    snap, links = {}, {}
+    acc = rt.project_access()  # the read policy applies before any byte of a project file is read
     for name in sorted(names):
         p = root / name
-        if p.is_file():
+        if not Path(name).is_absolute() and rt.through_link(root, name, links):
+            snap[name] = "link"  # listed (a change to the link itself shows), never followed or hashed
+        elif acc is None or acc.everything or (not Path(name).is_absolute() and acc.why(name)):
+            try:  # excluded or Read-denied: compared by size and modification time only, never read or hashed
+                st = p.stat()
+                snap[name] = "%s%d:%d" % (RESTRICTED, st.st_size, st.st_mtime_ns)
+            except OSError:
+                pass
+        elif p.is_file():
             try:
                 snap[name] = file_sha(p)
             except OSError:
@@ -1658,8 +1631,12 @@ def current_hashes(t):
     return one(t.get("payload")), one(t.get("review"))
 
 
-def go_state(t):
-    """(ok, detail): an approved task whose payload and review still match what the user approved."""
+GO_MAX_AGE_HOURS = 24  # an unused go expires; a later send needs the review shown again and a new go
+
+
+def go_state(t, for_send=False):
+    """(ok, detail): an approved task whose payload and review still match what the user approved. for_send: also
+    unused and younger than GO_MAX_AGE_HOURS (the go is single-use: `verify-go --send` records the use)."""
     if t.get("gate") not in GO_GATES:
         return False, "task has no outbound or inbound gate"
     a = t.get("approval")
@@ -1670,7 +1647,19 @@ def go_state(t):
         return False, "payload changed after the go (now %s, approved %s)" % (pay, a.get("payload_sha256"))
     if rev != a.get("review_sha256"):
         return False, "review changed after the go (now %s, approved %s)" % (rev, a.get("review_sha256"))
-    return True, "payload %s, review %s, go %r at %s" % (pay, rev, a.get("go"), a.get("at"))
+    if for_send and a.get("used_at"):
+        return False, ("the go was already used for a send at %s; one go covers one send: a new send needs a new "
+                       "round (set pending, stage, show-review, the user's go)" % a["used_at"])
+    if for_send:
+        try:
+            age = (dt.datetime.now().astimezone() - dt.datetime.fromisoformat(a.get("at") or "")).total_seconds()
+        except (TypeError, ValueError):
+            age = None
+        if age is None or age > GO_MAX_AGE_HOURS * 3600:
+            return False, ("the go of %s is more than %d hours old; show the review again and ask for a new go"
+                           % (a.get("at"), GO_MAX_AGE_HOURS))
+    used = "; used for a send at %s" % a["used_at"] if a.get("used_at") else ""
+    return True, "payload %s, review %s, go %r at %s%s" % (pay, rev, a.get("go"), a.get("at"), used)
 
 
 def norm(text):
@@ -1772,14 +1761,21 @@ def cmd_approve(path, tid, go, sha):
     return 0
 
 
-def cmd_verify_go(path, tid):
-    tasks = load_valid(path)
-    if tasks is None:
-        return 1
-    t = find(tasks, tid)
-    if t is None:
-        return fail("no task with id '%s'" % tid)
-    ok, detail = go_state(t)
+def cmd_verify_go(path, tid, send=False):
+    with Lock(path):  # --send checks and records the use in one step, so two senders cannot both pass
+        tasks = load_valid(path)
+        if tasks is None:
+            return 1
+        t = find(tasks, tid)
+        if t is None:
+            return fail("no task with id '%s'" % tid)
+        ok, detail = go_state(t, for_send=send)
+        if ok and send:
+            t["approval"]["used_at"] = now()
+            t["updated"] = t["approval"]["used_at"]
+            t.setdefault("history", []).append({"at": t["updated"], "go_used": t["approval"]["payload_sha256"][:12]})
+            save(path, tasks)
+            detail += "; this send is recorded, the go cannot be used again"
     print("%s: %s (%s)" % ("GO VERIFIED" if ok else "NO VALID GO", tid, detail))
     return 0 if ok else 1
 
@@ -2292,6 +2288,10 @@ def cmd_evidence(path, tid):
             lines.append("Snapshot taken at dispatch, %s (git-visible files plus the task's own paths)." % snap_at)
             for label, items in (("added", added), ("modified", modified), ("deleted", deleted)):
                 lines.append("- %s (%d): %s" % (label, len(items), ", ".join(items[:200]) or "none"))
+            hidden = sorted(f for f in touched if str(after.get(f, "")).startswith(RESTRICTED))
+            if hidden:
+                lines.append("- excluded or Read-denied, so compared by size and modification time only (never read; "
+                             "a same-size edit with its time restored would not show): %s" % ", ".join(hidden[:200]))
             others = sorted({x["id"] for _, x in tasks if x["id"] != tid and any(
                 h.get("to") == "dispatched" and h.get("at", "") >= snap_at for h in x.get("history", []))}
                 | {x["id"] for _, x in tasks if x["id"] != tid and x["status"] == "dispatched"})
@@ -3091,6 +3091,8 @@ def main():
     for name in ("show", "show-review", "verify-go", "checks", "evidence", "record-judge", "brief", "record-builder",
                  "arbitrate"):
         sub.add_parser(name).add_argument("id")
+    sub.choices["verify-go"].add_argument("--send", action="store_true",
+                                          help="right before the send: refuse a used or expired go, record the use")
     it = sub.add_parser("intent")
     isub = it.add_subparsers(dest="intent_cmd", required=True)
     ia = isub.add_parser("add")
@@ -3200,7 +3202,7 @@ def main():
             "stage": lambda: cmd_stage(path, a.id, a.payload, a.review),
             "show-review": lambda: cmd_show_review(path, a.id),
             "approve": lambda: cmd_approve(path, a.id, a.go, a.sha),
-            "verify-go": lambda: cmd_verify_go(path, a.id),
+            "verify-go": lambda: cmd_verify_go(path, a.id, a.send),
             "add-check": lambda: cmd_add_check(path, a.id, a.command),
             "checks": lambda: cmd_checks(path, a.id),
             "evidence": lambda: cmd_evidence(path, a.id),

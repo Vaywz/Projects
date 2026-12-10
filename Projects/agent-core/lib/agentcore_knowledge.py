@@ -93,6 +93,9 @@ OUT_OF_USE = {"archived", "rejected", "superseded"}
 NOT_RETRIEVED = {"project", "technology", "workflow", "file", "verification", "client", "environment"}
 METADATA_TYPES = {"project", "technology", "workflow", "file", "verification", "client", "environment"}  # structure
 INFRA_TYPES = {"client", "environment", "infrastructure", "risk"}
+# node types that exist only while their source file or learning candidate may be read: `relate` never makes a stub
+# of one (a stub has no source path, so the read policy could not hide it); path-keyed ids are checked by blocked_id
+SOURCED_TYPES = {"skill", "rule", "agent", "decision", "doc", "instruction", "reference", "candidate"}
 INFRA_WORKFLOWS = {"devops", "crypto-readiness"}  # only these bring infrastructure records into a context package
 DERIVED_TYPES = {"component", "dependency"}       # facts read mechanically from configuration files
 TEXT_TYPES = {"instruction", "skill", "reference", "rule", "agent", "decision"}   # Markdown the checks read
@@ -262,6 +265,10 @@ def blocked(acc, r):
     if blocked_id(acc, r["id"]):
         return True
     paths = [r.get("source_path"), r.get("lock_path"), r.get("component")] + list((r.get("sources") or {}).keys())
+    if r.get("type") == "technology":  # detected from a file: its evidence is "<path>" or "<path>: <detail>"
+        paths.append(str(r.get("evidence") or "").split(": ", 1)[0])
+    if str(r.get("id", "")).startswith("candidate:"):  # a learning candidate about a path the policy now hides
+        paths.append(r.get("scope"))
     return any(blocked_path(acc, x) for x in paths if isinstance(x, str))
 
 
@@ -988,10 +995,12 @@ def build(pl, files, truncated, disc, acc):
             if rel not in RELS or not src or not dst:
                 continue
             for nid in (src, dst):
-                if nid not in records and nid.split(":", 1)[0] in NODE_TYPES:
+                kind = nid.split(":", 1)[0]
+                if nid not in records and kind in NODE_TYPES and kind not in SOURCED_TYPES:
                     add({"id": nid, "type": nid.split(":", 1)[0], "title": nid.split(":", 1)[1][:120],
                          "verification": "unverified"})
-            edge(src, rel, dst, e.get("status", "proposed"), e.get("evidence") or "related by hand")
+            if src in records and dst in records:  # a record built from a file exists only while the file may be read
+                edge(src, rel, dst, e.get("status", "proposed"), e.get("evidence") or "related by hand")
 
     # staleness: changed since verified, changed dependencies, missing referenced files
     for rid, e in verify_events.items():
@@ -1077,37 +1086,18 @@ def write_json(path, data):
     os.unlink(str(tmp))
 
 
-class BuildLock:
-    """One index build per worktree at a time; a lock older than two minutes is taken as abandoned."""
+class BuildLock(rt.FileLock):
+    """One index build per worktree at a time (rt.FileLock: held through the operating system, never broken by age;
+    an abandoned build's lock is released by the operating system when its process ends)."""
 
-    def __init__(self, path, wait=30.0, stale=120.0):
-        self.path, self.wait, self.stale = str(path), wait, stale
+    def __init__(self, path, wait=30.0):
+        super().__init__(path, wait, "the knowledge index build")
 
     def __enter__(self):
-        deadline = time.time() + self.wait
-        while True:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, ("%d %s\n" % (os.getpid(), now())).encode())
-                os.close(fd)
-                return self
-            except FileExistsError:
-                try:
-                    if time.time() - os.path.getmtime(self.path) > self.stale:
-                        os.unlink(self.path)
-                        continue
-                except OSError:
-                    continue
-                if time.time() > deadline:
-                    raise Refused("the knowledge index is being built by another process (%s); the current index "
-                                  "is unchanged, try again later" % self.path)
-                time.sleep(0.05)
-
-    def __exit__(self, *exc):
         try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+            return super().__enter__()
+        except rt.LockTimeout as e:
+            raise Refused("%s; the current index is unchanged" % e)
 
 
 def read_meta(path):
@@ -1156,16 +1146,38 @@ def read_brief(path):
         return {}
 
 
-def change_report(old, records):
+def hidden_ids(path, acc):
+    """Ids of an existing index's records that the current read policy hides (to keep them out of the change report)."""
+    try:
+        with open_ro(path) as con:
+            rows = con.execute("SELECT %s, extra FROM records" % ", ".join(COLUMNS)).fetchall()
+    except sqlite3.Error:
+        return set()
+    out = set()
+    for row in rows:
+        r = dict(zip(COLUMNS, row[:-1]))
+        try:
+            r.update(json.loads(row[-1] or "{}"))
+        except ValueError:
+            pass
+        if blocked(acc, r):
+            out.add(r["id"])
+    return out
+
+
+def change_report(old, records, hidden=()):
+    """Counts of added, changed and removed records, and up to twelve ids; a record the read policy now hides is
+    counted but never named."""
     new = {rid: (r["source_hash"], json.dumps({k: v for k, v in r.items() if k not in COLUMNS}, ensure_ascii=False,
                                                sort_keys=True), r["summary"], r["lifecycle"], r["verification"])
            for rid, r in records.items()}
     added = sorted(set(new) - set(old))
     removed = sorted(set(old) - set(new))
     changed = sorted(rid for rid in set(new) & set(old) if new[rid] != old[rid])
+    named = [i for i in removed if i not in hidden]
     return {"added": len(added), "changed": len(changed), "removed": len(removed),
             "unchanged": len(new) - len(added) - len(changed), "first_build": not old,
-            "ids": (["+" + i for i in added] + ["~" + i for i in changed] + ["-" + i for i in removed])[:12]}
+            "ids": (["+" + i for i in added] + ["~" + i for i in changed] + ["-" + i for i in named])[:12]}
 
 
 def refresh(force=False):
@@ -1182,6 +1194,7 @@ def refresh(force=False):
         if not force and meta.get("fingerprint") == fp and meta.get("schema") == str(SCHEMA):
             return "unchanged", meta  # another process built it while this one waited
         old = read_brief(pl["index"]) if pl["index"].is_file() else {}
+        old_hidden = hidden_ids(pl["index"], acc) if old else set()
         records, edges, det, relevant = build(pl, files, truncated, disc, acc)
         known = {e.get("id") for e in load_events(pl["state"]) if e.get("event") == "seen"}
         new = [rid for rid, r in records.items() if r["source_path"] and rid not in known]
@@ -1189,7 +1202,7 @@ def refresh(force=False):
             append_event(pl["state"], {"event": "seen", "id": rid, "at": now()})
         info = pl["info"]
         fp = fingerprint(pl, files, disc, settings, acc)  # after the seen events, so the next run finds nothing changed
-        delta = change_report(old, records)
+        delta = change_report(old, records, old_hidden)
         types = Counter(r["type"] for r in records.values())
         knowledge = sum(n for t, n in types.items() if t not in METADATA_TYPES)
         meta = {"schema": SCHEMA, "fingerprint": fp, "built": now(), "project_key": info["project_key"],
@@ -2073,12 +2086,22 @@ def memory_dirs(pl, given=None):
 def evaluate_memory(pl, given=None):
     root = pl["root"]
     entries = []
+    acc, top = None, Path(root).resolve()
     for d in memory_dirs(pl, given):
         if not d.is_dir():
             continue
+        in_project = d == top or top in d.parents
+        if in_project:  # a folder of the project itself: its read policy applies before any file is opened
+            acc = acc or access_for(pl)
+            why = acc.why_file(d.relative_to(top).as_posix())
+            if why:
+                raise Refused("REFUSED: %s is excluded or Read-denied in this project (%s); AgentCore does not read it"
+                              % (d.relative_to(top).as_posix(), why))
         for f in sorted(d.glob("*.md"))[:MEMORY_FILES]:
             if f.name.upper() == "MEMORY.MD" or not f.is_file():
                 continue  # the index of the memory folder: pointers, not facts
+            if in_project and acc.why_file(f.relative_to(top).as_posix()):
+                continue
             data = f.open("rb").read(MEMORY_BYTES)
             text = data.decode("utf-8", "replace")
             fm, body, _ = split_frontmatter(text)

@@ -56,7 +56,7 @@ appending, inserting or importing function. A script that does is a write, whate
    through `visual-qa` (`tokens-diff` against the code's tokens).
 3. **code-to-design** (writes): in PREPARE write `payloads/[ID]/penpot.txt`: file, page, session ID,
    the change list, every `execute_code` script verbatim, how to undo (the saved version or the
-   duplicate). After the go and `verify-go`, run exactly those scripts once each, then export the
+   duplicate). After the go and `verify-go --send`, run exactly those scripts once each, then export the
    changed frames into `artifacts/[ID]/` as after-change evidence.
 4. **audit** (read only): export the frames in scope; findings as EVIDENCE (location, rule or token,
    artifact) or PREFERENCE (separate, never a defect).

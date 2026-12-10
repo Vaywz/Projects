@@ -86,8 +86,8 @@ and acceptance; inputs are its dependencies' current versions; output is `D reco
 - Ask for an approval only where the table says, and only for consequential decisions: journeys,
   navigation, screen relationships and behaviour (UX); appearance, brand, typography, colour, components
   and responsive layout (UI). Routine changes inside the approved scope are not turned into questions.
-- Show the exact version (`D show DID STAGE`: files and sha256 prefix), then record the user's own
-  reply: `D approve DID STAGE --go '[their words]' --sha [prefix]`. The original request is not an
+- Show the exact version (`D show DID STAGE`: files and sha256 prefix; it records the showing, and an
+  approval of a version never shown is refused), then record the user's own reply: `D approve DID STAGE --go '[their words]' --sha [prefix]`. The original request is not an
   approval, and an approval never covers a later version.
 - Batch questions: one message with every open question and every draft awaiting approval.
 - These are design approvals: every outbound, inbound, setup or Penpot gate still needs its own go.

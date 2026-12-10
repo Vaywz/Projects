@@ -132,9 +132,45 @@ def discovery_limits(given=None):
     return {k: max(0 if k == "max_depth" else 1, min(v, DISCOVERY_CEILINGS[k])) for k, v in limits.items()}
 
 
+# Windows and macOS file systems are case-insensitive by default: a rule for Secrets/ must also hide secrets/.
+FOLD_CASE = os.name == "nt" or sys.platform == "darwin"
+_REPARSE_MOUNT_POINT = 0xA0000003  # a Windows directory junction (stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def is_link(entry):
+    """A directory entry that leads elsewhere: a symbolic link or a Windows junction. Walks never follow one."""
+    try:
+        if entry.is_symlink():
+            return True
+        return os.name == "nt" and getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0) == _REPARSE_MOUNT_POINT
+    except OSError:
+        return True
+
+
+def norm_rel(rel):
+    """The canonical spelling of a project-relative path: forward slashes, no empty or '.' parts and, on Windows,
+    no trailing dots or spaces (which Windows drops when it opens the file). None for a path that climbs ('..')."""
+    parts = []
+    for part in str(rel or "").replace("\\", "/").split("/"):
+        if os.name == "nt":
+            part = part.rstrip(" .") if part not in (".", "..") else part
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _fold(text):
+    return text.casefold() if FOLD_CASE else text
+
+
 def path_matches(rel, pattern):
-    """Whether a project-relative path (posix) falls under a gitignore-style pattern ('dir/**', '**/x', 'a/*.json')."""
-    p = (pattern or "").strip()
+    """Whether a project-relative path (posix) falls under a gitignore-style pattern ('dir/**', '**/x', 'a/*.json').
+    Case-insensitive on Windows and macOS, like their file systems."""
+    rel = _fold(rel)
+    p = _fold((pattern or "").strip())
     if p.startswith("./"):
         p = p[2:]
     elif p.startswith("/") and not p.startswith("//"):
@@ -203,14 +239,39 @@ class Access:
                      [("denied by a Read rule", x) for x in denies]
 
     def why(self, rel):
+        """Why the path, as written, may not be read (None: it may). The spelling is normalised first ('./a',
+        'a/./b', Windows trailing dots and letter case), so another spelling of a hidden path is hidden too."""
         if self.everything:
             return "denied by a Read rule"
-        rel = (rel or "").strip("/")
-        if not rel or rel == ".":
+        rel = norm_rel(rel)
+        if rel is None:
+            return "not a path inside the project"
+        if not rel:
             return None
         for why, pattern in self.rules:
             if path_matches(rel, pattern):
                 return why
+        return None
+
+    def why_file(self, rel):
+        """why(), and also for where the path really leads: a symbolic link or junction (anywhere along it) that
+        leaves the project or reaches a hidden path is refused. For a path named explicitly before it is read; the
+        target is resolved through the file system's metadata only, never by reading the file."""
+        why = self.why(rel)
+        if why:
+            return why
+        rel = norm_rel(rel)
+        p = self.root / rel if rel else self.root
+        if not os.path.lexists(str(p)):
+            return None
+        real = Path(os.path.realpath(str(p)))
+        if real != self.root and self.root not in real.parents:
+            return "leads outside the project through a link"
+        real_rel = real.relative_to(self.root).as_posix() if real != self.root else ""
+        if _fold(real_rel) != _fold(rel):
+            inner = self.why(real_rel)
+            if inner:
+                return inner + " (reached through a link)"
         return None
 
     def allows(self, rel):
@@ -357,8 +418,8 @@ def discover(root, limits=None, exclude=(), gitignore=True, access=None):
                 out["components"].append({"path": rel or ".", "markers": markers})
         for e in entries:
             try:
-                if not e.is_dir(follow_symlinks=False):
-                    continue  # symlinked folders are never followed
+                if not e.is_dir(follow_symlinks=False) or is_link(e):
+                    continue  # symbolic links and Windows junctions are never followed
             except OSError:
                 continue
             if e.name.startswith(".") or e.name.lower() in EXCLUDED_DIRS:
@@ -419,16 +480,22 @@ def detect_in(base, prefix, denied=lambda rel: False):
         add("filament", ev("composer.json") + ": filament/filament")
     if "livewire/livewire" in ckeys:
         add("livewire", ev("composer.json") + ": livewire/livewire")
-    if exists("wp-config.php") or exists("wp-content") or {"johnpbloch/wordpress", "roots/wordpress"} & ckeys:
-        add("wordpress", ev("wp-config.php / wp-content / composer.json"))
-    if exists("wp-content/plugins/woocommerce") or any("woocommerce" in k for k in ckeys):
-        add("woocommerce", ev("wp-content/plugins/woocommerce or composer.json"))
+    # evidence is "<project-relative path>" or "<path>: <detail>", so the read policy can hide it later
+    wp = next((f for f in ("wp-config.php", "wp-content") if exists(f)), None)
+    if wp or {"johnpbloch/wordpress", "roots/wordpress"} & ckeys:
+        add("wordpress", ev(wp) if wp else ev("composer.json") + ": wordpress")
+    if exists("wp-content/plugins/woocommerce"):
+        add("woocommerce", ev("wp-content/plugins/woocommerce"))
+    elif any("woocommerce" in k for k in ckeys):
+        add("woocommerce", ev("composer.json") + ": woocommerce")
     if pkeys & {"react", "next", "@remix-run/react"}:
         add("react", ev("package.json") + ": react")
     if "vue" in pkeys or "nuxt" in pkeys:
         add("vue", ev("package.json") + ": vue")
-    if any(k.startswith("@inertiajs/") for k in pkeys) or "inertiajs/inertia-laravel" in ckeys:
-        add("inertia", ev("package.json/composer.json") + ": inertia")
+    if any(k.startswith("@inertiajs/") for k in pkeys):
+        add("inertia", ev("package.json") + ": inertia")
+    elif "inertiajs/inertia-laravel" in ckeys:
+        add("inertia", ev("composer.json") + ": inertia")
     if package:
         add("node", ev("package.json"))
     if "vite" in pkeys:
@@ -437,18 +504,23 @@ def detect_in(base, prefix, denied=lambda rel: False):
         add("typescript", ev("package.json") + ": typescript")
     if "tailwindcss" in pkeys:
         add("tailwind", ev("package.json") + ": tailwindcss")
-    if "@playwright/test" in pkeys or "playwright" in pkeys or exists("playwright.config.ts") \
-            or exists("playwright.config.js"):
-        add("playwright", ev("package.json or playwright.config"))
-    py = "\n".join(read(n) for n in ("pyproject.toml", "requirements.txt", "requirements-dev.txt"))
-    if py.strip() or exists("setup.py"):
-        add("python", ev("pyproject.toml / requirements.txt / setup.py"))
-    if exists("manage.py") or re.search(r"(?im)^\s*[\"']?django\b", py):
-        add("django", ev("manage.py") if exists("manage.py") else ev("Python requirements") + ": django")
+    pwconf = next((f for f in ("playwright.config.ts", "playwright.config.js") if exists(f)), None)
+    if "@playwright/test" in pkeys or "playwright" in pkeys or pwconf:
+        add("playwright", ev(pwconf) if pwconf else ev("package.json") + ": playwright")
+    pyfiles = {n: read(n) for n in ("pyproject.toml", "requirements.txt", "requirements-dev.txt")}
+    py = "\n".join(pyfiles.values())
+    pyfirst = next((n for n, t in pyfiles.items() if t.strip()), None)
+    if pyfirst or exists("setup.py"):
+        add("python", ev(pyfirst or "setup.py"))
+    djfile = next((n for n, t in pyfiles.items() if re.search(r"(?im)^\s*[\"']?django\b", t)), None)
+    if exists("manage.py") or djfile:
+        add("django", ev("manage.py") if exists("manage.py") else ev(djfile) + ": django")
     compose_names = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
-    compose = "\n".join(read(n) for n in compose_names)
-    if exists("Dockerfile") or compose.strip():
-        add("docker", ev("Dockerfile / compose file"))
+    composes = {n: read(n) for n in compose_names}
+    compose = "\n".join(composes.values())
+    cfirst = next((n for n, t in composes.items() if t.strip()), None)
+    if exists("Dockerfile") or cfirst:
+        add("docker", ev("Dockerfile" if exists("Dockerfile") else cfirst))
     for d in ("nginx.conf", "nginx", "docker/nginx", ".docker/nginx", "deploy/nginx"):
         if exists(d):
             add("nginx", ev(d))
@@ -462,9 +534,18 @@ def detect_in(base, prefix, denied=lambda rel: False):
         if exists(d):
             add("sql", ev(d))
             break
-    if "sql" not in found and re.search(r"(?i)\b(mysql|mariadb|postgres|postgresql)\b", compose):
-        add("sql", ev("compose file") + ": database service")
-    units = [p.name for d in (base, base / "deploy") if d.is_dir() for p in d.glob("*.service")]
+    dbfile = next((n for n, t in composes.items() if re.search(r"(?i)\b(mysql|mariadb|postgres|postgresql)\b", t)),
+                  None)
+    if "sql" not in found and dbfile:
+        add("sql", ev(dbfile) + ": database service")
+    units = []  # systemd unit files, by name only, in folders and files the read policy allows
+    for folder in ("", "deploy"):
+        if (folder and denied(ev(folder))) or not (base / folder).is_dir():
+            continue
+        for p in sorted((base / folder).glob("*.service")):
+            unit = (folder + "/" if folder else "") + p.name
+            if not denied(ev(unit)):
+                units.append(unit)
     for d in ("ansible.cfg", "deploy", "Procfile", "Vagrantfile"):
         if exists(d):
             add("linux-server", ev(d))
@@ -502,7 +583,7 @@ def detect(root, limits=None, exclude=(), discovered=None, access=None, gitignor
     for comp in [] if access.everything else disc["components"]:
         rel = comp["path"]
         techs = detect_in(root if rel == "." else root / rel, "" if rel == "." else rel,
-                          lambda r: not access.allows(r))
+                          lambda r: access.why_file(r) is not None)
         for name, evidence in techs.items():
             found.setdefault(name, evidence)
         if comp["markers"]:
@@ -550,6 +631,12 @@ def score(text, triggers):
     return hits
 
 
+# Playbooks that bring governance context (infrastructure, client delivery): as the best match one trigger is
+# enough, but as an extra playbook beside another domain they need two, so a word like "deploy" in ordinary
+# development ("the deploy date formatter") does not load infrastructure or delivery context.
+HEAVY = {"devops", "crypto-readiness", "product-delivery"}
+
+
 def suggest(text, max_n=2, root=".", use_detect=True, techs=None):
     max_n = max(1, min(int(max_n), MAX_COMBINED))
     scored = []
@@ -559,12 +646,14 @@ def suggest(text, max_n=2, root=".", use_detect=True, techs=None):
             scored.append((len(hits), w, hits))
     # A playbook for a tool the user named (explicit: true, e.g. Penpot) is kept whenever it matched; the others need
     # at least half the best score, so a weak second match does not pull in another playbook.
-    scored.sort(key=lambda x: (not x[1]["explicit"], -x[0], x[1]["name"]))
+    scored.sort(key=lambda x: (not x[1]["explicit"], -x[0], x[1]["name"] in HEAVY, x[1]["name"]))
     chosen = []
     if scored:
         best = max(n for n, w, _ in scored if not w["explicit"]) if any(not w["explicit"] for _, w, _ in scored) else 0
         floor = max(1, math.ceil(best / 2.0))
         chosen = [(w, hits) for n, w, hits in scored if w["explicit"] or n >= floor][:max_n]
+        chosen = [(w, hits) for i, (w, hits) in enumerate(chosen)
+                  if i == 0 or w["name"] not in HEAVY or len(hits) >= 2]
     if techs is not None:  # the stack is already known (K init or an earlier detect): no discovery walk
         root_path = Path(root).resolve()
         det = {"technologies": [{"name": t} for t in techs],

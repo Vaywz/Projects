@@ -58,8 +58,8 @@ the brief is new scope.
 ## Clarify, then approve
 - Resolve non-critical ambiguity with a labelled assumption. Ask only what blocks a consequential
   decision; put every such question in one message, with the draft and the assumptions listed.
-- Record the draft: `D record DID requirements --file [work]/requirements.md`. Show it and its sha256
-  prefix, then `D approve DID requirements --go '[the user's reply]' --sha [prefix]`. A draft is never
+- Record the draft: `D record DID requirements --file [work]/requirements.md`. Show it with
+  `D show DID requirements` (recorded; required before the approval) and its sha256 prefix, then `D approve DID requirements --go '[the user's reply]' --sha [prefix]`. A draft is never
   the agreed scope.
 - In a Concierge session, the user's words are also kept in the ledger (`T intent add --source user`),
   and the interpretation the user did not confirm as `--source concierge --kind assumption`.

@@ -42,8 +42,6 @@ import os
 import re
 import shutil
 import sys
-import tempfile
-import time
 from pathlib import Path
 
 LIB = Path(__file__).resolve().parent
@@ -95,7 +93,6 @@ MAX_COPY = 20 * 1024 * 1024
 MAX_REQUIREMENTS_TEXT = 100000
 MAX_QUOTE = 300
 MAX_SNAPSHOT_FILES = 20000
-BIG = 50 * 1024 * 1024
 DEFAULTS = {"max_matrix_cells": 8, "research_review_days": 90}
 CEILING_MATRIX = 24
 SKIP_WALK = {".git", "node_modules", "vendor", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".nuxt",
@@ -125,19 +122,22 @@ def sha_bytes(data):
 
 
 def file_sha(p):
-    st = p.stat()
-    if st.st_size > BIG:
-        return "big:%d:%d" % (st.st_size, int(st.st_mtime))
-    return sha_bytes(p.read_bytes())
+    """sha256 of the whole content, whatever the size (0.8.0 judged files over 50 MB by size and time only)."""
+    return rt.file_sha256(p)
+
+
+def tree_files(target):
+    """The regular files of a folder as (relative path, Path), never through a symbolic link or junction."""
+    return rt.walk_files(target)
 
 
 def tree_sha(target):
-    """sha256 of a file, or of a folder as sorted 'sha256  relative/path' lines (as tasks.py hash)."""
+    """sha256 of a file, or of a folder as sorted 'sha256  relative/path' lines (as tasks.py hash). Links inside the
+    folder are neither followed nor hashed."""
     target = Path(target)
     if target.is_file():
         return file_sha(target)
-    lines = ["%s  %s" % (file_sha(p), p.relative_to(target).as_posix())
-             for p in sorted(target.rglob("*")) if p.is_file()]
+    lines = ["%s  %s" % (file_sha(p), rel) for rel, p in tree_files(target)]
     return sha_bytes("\n".join(lines).encode("utf-8"))
 
 
@@ -206,7 +206,7 @@ def policy_block(p):
     p = Path(p).resolve()
     rels = [p.relative_to(root).as_posix() if p != root else ""]
     if p.is_dir():
-        rels += [f.relative_to(root).as_posix() for f in p.rglob("*") if f.is_file()]
+        rels += [f.relative_to(root).as_posix() for _, f in tree_files(p)]
     for rel in rels:
         why = acc.why(rel)
         if why:
@@ -232,49 +232,22 @@ def where_kind(p):
                   "files in the delivery's work/ folder (D where DID)" % p.as_posix())
 
 
-class Lock:
-    def __init__(self, folder, wait=20.0, stale=120.0):
-        self.path = str(Path(folder) / ".lock")
-        self.wait, self.stale = wait, stale
+class Lock(rt.FileLock):
+    """One writer per delivery at a time (rt.FileLock: held through the operating system, never broken by age)."""
+
+    def __init__(self, folder, wait=20.0):
+        super().__init__(Path(folder) / ".lock", wait, "the delivery")
 
     def __enter__(self):
-        deadline = time.time() + self.wait
-        while True:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
-                return self
-            except FileExistsError:
-                try:
-                    if time.time() - os.path.getmtime(self.path) > self.stale:
-                        os.unlink(self.path)
-                        continue
-                except OSError:
-                    continue
-                if time.time() > deadline:
-                    raise Refused("the delivery is locked by another writer: %s" % self.path)
-                time.sleep(0.05)
-
-    def __exit__(self, *exc):
         try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+            return super().__enter__()
+        except rt.LockTimeout as e:
+            raise Refused(str(e))
 
 
 def atomic_write(path, text):
     rt.ensure_dir(path.parent)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".json")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    for i in range(20):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            time.sleep(0.05 * (i + 1))
-    os.replace(tmp, path)
+    rt.atomic_write(path, text, suffix=".json")
 
 
 def load(did):
@@ -311,26 +284,23 @@ def project_snapshot(with_files=False):
     head = rt._git(root, "rev-parse", "HEAD")
     branch = rt._git(root, "rev-parse", "--abbrev-ref", "HEAD") if head else None
     listed = rt._git(root, "ls-files", "-co", "--exclude-standard", "-z")
-    names, truncated = set(), False
+    names, truncated, walked = set(), False, False
     if listed is not None:
         names = {x for x in listed.split("\0") if x}
     else:
-        for dirpath, dirnames, files in os.walk(root):
-            rel = Path(dirpath).relative_to(root).as_posix()
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_WALK and not d.startswith(".")
-                                 and acc.allows(d if rel == "." else rel + "/" + d))
-            for f in files:
-                names.add((Path(dirpath) / f).relative_to(root).as_posix())
-            if len(names) > MAX_SNAPSHOT_FILES:
-                truncated = True
-                break
+        found = rt.walk_files(root, lambda rel, name: name in SKIP_WALK or name.startswith(".")
+                              or not acc.allows(rel), limit=MAX_SNAPSHOT_FILES)
+        names = {rel for rel, _ in found}
+        truncated, walked = len(names) > MAX_SNAPSHOT_FILES, True  # the walk already left out every link
     total = len(names)
     names = set() if acc.everything else {n for n in names if acc.allows(n)}
     hidden = total - len(names)
-    files = {}
+    files, links = {}, {}
     for name in sorted(names)[:MAX_SNAPSHOT_FILES]:
         p = root / name
         try:
+            if not walked and rt.through_link(root, name, links):
+                continue  # a link, or a path through one, is never followed: its target is not hashed
             if p.is_file():
                 files[name] = file_sha(p)
         except OSError:
@@ -624,14 +594,21 @@ def evaluate(data, ctx):
                 reasons.append("requirements %s changed (r%s -> r%d)" % (", ".join(changed[:8]), v.get("req_rev"), acc_v))
         if KIND[s] in FILE_KINDS:
             for f in v.get("files") or []:
+                # every recorded file, in the project or in the runtime's work/ folder, and its stored copy: an
+                # approval stays bound to the exact content that was recorded and shown
                 src = Path(f["source"])
+                copy = Path(f["copy"]) if f.get("copy") else None
                 try:
-                    if f.get("location") == "project" and src.exists() and policy_block(src):
+                    if not src.exists():
+                        reasons.append("%s is missing since v%d was recorded" % (f["name"], v["v"]))
+                    elif f.get("location") == "project" and policy_block(src):
                         reasons.append("%s is now excluded or Read-denied; it is not re-read" % f["name"])
-                    elif f.get("location") == "project" and src.exists() and tree_sha(src) != f["sha"]:
+                    elif tree_sha(src) != f["sha"]:
                         reasons.append("%s changed since v%d was recorded" % (f["name"], v["v"]))
-                except OSError:
-                    pass
+                    elif copy is not None and (not copy.exists() or tree_sha(copy) != f["sha"]):
+                        reasons.append("the stored copy of %s in v%d is missing or was changed" % (f["name"], v["v"]))
+                except OSError as e:
+                    reasons.append("%s could not be re-read (%s)" % (f["name"], e.__class__.__name__))
         elif KIND[s] == "snapshot" and ctx.snapshot()["digest"] != v["sha"]:
             reasons.append("the project changed since v%d was recorded" % v["v"])
         elif KIND[s] == "qa" and qa_digest(data, s, ctx) != v["sha"]:
@@ -929,6 +906,16 @@ def cmd_show(did, stage):
     if not vs:
         print("%s: no version recorded" % subj)
         return 0
+    cur = vs[-1]
+    if needs_approval(data, subj) and not cur.get("approval"):
+        # the showing an approval needs (as the ledger's show-review): bound to this version's hash
+        with Lock(folder):
+            folder, data = load(did)
+            vs = versions(data, subj)
+            cur = vs[-1]
+            cur["shown"] = {"at": now(), "sha": cur["sha"]}
+            history(data, "show", stage=subj, v=cur["v"], sha=cur["sha"])
+            save(folder, data)
     for v in vs:
         state = "approved" if v.get("approval") else ("draft" if needs_approval(data, subj) else "recorded")
         if v is not vs[-1]:
@@ -941,6 +928,10 @@ def cmd_show(did, stage):
             print("    approved %s: %s" % (v["approval"]["at"], short(v["approval"]["go"], 160)))
         if v.get("note"):
             print("    note: " + short(v["note"], 200))
+    if cur.get("shown") and not cur.get("approval"):
+        print("SHOWN: %s v%d %s - present exactly these files to the user; an approval quotes their reply and this "
+              "prefix: D approve %s %s --go '[their words]' --sha %s"
+              % (subj, cur["v"], cur["sha"][:12], did, stage, cur["sha"][:12]))
     return 0
 
 
@@ -974,13 +965,14 @@ def take_files(paths, stage, folder, v):
         if not p.exists():
             raise Refused("REFUSED: %s does not exist" % p.as_posix())
         loc = where_kind(p)
-        size = p.stat().st_size if p.is_file() else sum(x.stat().st_size for x in p.rglob("*") if x.is_file())
+        size = p.stat().st_size if p.is_file() else sum(x.stat().st_size for _, x in tree_files(p))
         item = {"name": p.name, "source": p.resolve().as_posix(), "location": loc, "sha": tree_sha(p)}
         if size <= MAX_COPY:
             rt.ensure_dir(dest)
             target = dest / p.name
-            if p.is_dir():
-                shutil.copytree(str(p), str(target))
+            if p.is_dir():  # links inside the folder are left out, as in its hash
+                shutil.copytree(str(p), str(target), ignore=lambda d, names: [
+                    n for n in names if rt.is_link(Path(d) / n)])
             else:
                 shutil.copyfile(str(p), str(target))
             item["copy"] = target.as_posix()
@@ -993,7 +985,8 @@ def take_files(paths, stage, folder, v):
 def read_text(path):
     p = Path(path)
     if p.is_dir():
-        return "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in sorted(p.rglob("*.md")))
+        return "\n".join(f.read_text(encoding="utf-8", errors="replace") for rel, f in tree_files(p)
+                         if rel.endswith(".md"))
     return p.read_text(encoding="utf-8", errors="replace")
 
 
@@ -1143,6 +1136,10 @@ def cmd_approve(did, stage, go, sha):
         if not sha or len(sha) < 8 or not v["sha"].startswith(sha.lower()):
             raise Refused("REFUSED: --sha must be at least 8 characters of the version the user saw; the current is "
                           "%s v%d %s (D show %s %s)" % (subj, v["v"], v["sha"][:12], did, subj))
+        shown = v.get("shown") or {}
+        if shown.get("sha") != v["sha"] and not v.get("approval"):
+            raise Refused("REFUSED: %s v%d was never shown: run D show %s %s, present that exact version to the "
+                          "user, then record their reply" % (subj, v["v"], did, stage))
         if evaluate(data, ctx)[subj]["status"] == "stale":
             raise Refused("REFUSED: %s v%d is stale: record a current version, show it, then approve" % (subj, v["v"]))
         if go.strip().lower() == data["title"].strip().lower():

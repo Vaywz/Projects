@@ -186,7 +186,7 @@ While `T ready` lists tasks and budget remains, `T set ID dispatched`, then:
   user word for word (AWAITING_APPROVAL). A go:
   `T approve ID --go '[their reply, word for word]' --sha [the 12 characters]`; a change request:
   `T set ID pending --user '[their words]'`; a no: `T set ID cancelled`. Then executor in EXECUTE with
-  `T show ID` attached; it runs `T verify-go ID` before it sends or installs.
+  `T show ID` attached; it runs `T verify-go ID --send` before it sends or installs.
 
 When nobody can answer (a non-interactive run), a task awaiting a go stays `awaiting_go`: report and
 stop. An optional tool (Penpot) the Builder reports unavailable: say so in one line, and continue with

@@ -125,7 +125,7 @@ again.
 In the Concierge pipeline the Executor stops here: it writes the payload folder its brief names
 (`push.txt` naming the remote, branch, PR base, head commit sha and commit list, and the PR text) and
 this summary into the review file, and returns both paths; the Concierge gets the go. In step 7 it
-first runs the ledger's `verify-go`, then pushes that exact sha
+first runs the ledger's `verify-go --send`, then pushes that exact sha
 (`git push [remote] [sha]:refs/heads/[branch]`) and uses the PR text from the payload folder
 (`task-ledger`, gates.md).
 

@@ -62,7 +62,7 @@ project and worktree, writing nothing.
 | `stage ID --payload PATH --review FILE` | gated task, dispatched -> awaiting_go; both must be inside this worktree's runtime folder | ledger |
 | `show-review ID` | prints the whole review, the payload path and its hash prefix, and records that it was shown | ledger |
 | `approve ID --go TEXT --sha PREFIX` | awaiting_go -> approved (Gotchas) | ledger |
-| `verify-go ID` | `GO VERIFIED` (exit 0) or `NO VALID GO` (exit 1), with the hashes and the go | nothing |
+| `verify-go ID [--send]` | `GO VERIFIED` (exit 0) or `NO VALID GO` (exit 1), with the hashes and the go; `--send` refuses a used or 24-hour-old go | `--send`: the go's use (single-use) |
 | `add-check ID --command CMD` | registers a read-only check | ledger |
 | `checks ID` | each registered check with the exact line to run from the project root and its output file | the evidence folder |
 | `evidence ID` | writes the Judge's review package `evidence/[ID]/evidence-[attempt].md` (with the task's playbooks, the hashes of its knowledge sources and of its `artifacts/[ID]/` files) and records its sha256 and progress fingerprint; refused while the Builder is still active | the package, ledger |
