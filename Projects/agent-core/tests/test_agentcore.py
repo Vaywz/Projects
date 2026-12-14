@@ -425,6 +425,11 @@ class StaleAndDuplicate(LedgerTestCase):
         e.ok("cancel", old, "--stopped", "no")
         e.ok("set", "T1", "failed", "--result", "timed out")
         e.ok("set", "T1", "pending", "--hypothesis", "smaller change", "--expect", "finishes")
+        # rc.3: the new attempt waits until the old Builder's stop is confirmed (it may still be running)
+        code, _, err = e.T("set", "T1", "dispatched")
+        self.assertEqual(code, 2)
+        self.assertIn("may still be running", err)
+        e.ok("confirm-stop", old, "--evidence", "/tasks shows the agent stopped")
         e.ok("set", "T1", "dispatched")
         code, out, _ = e.T("finish", old, "--status", "completed")
         self.assertEqual(code, 3)
@@ -499,7 +504,11 @@ class Integrity(LedgerTestCase):
         self.assertIn("optional improvements never reject", err)
         code, _, err = e.judge("T1", ["PASS", "FAIL"], "APPROVED", invoke=False)
         self.assertIn("APPROVED with failing", err)
+        # rc.4: every criterion is mandatory, so NOT CHECKED never approves; an optional improvement never blocks
         code, _, err = e.judge("T1", ["PASS", "NOT CHECKED"], "APPROVED", optional=["nicer wording"], invoke=False)
+        self.assertEqual(code, 1)
+        self.assertIn("C2 NOT CHECKED", err)
+        code, _, err = e.judge("T1", ["PASS", "PASS"], "APPROVED", optional=["nicer wording"], invoke=False)
         self.assertEqual(code, 0, err)
 
     def test_evidence_integrity_and_stale_verdict(self):
@@ -1983,7 +1992,7 @@ class Intake(LedgerTestCase):
         e.ok("revise", "T1", "--intent", "U1", "--accept", "says hello there")
         code, out, _ = e.T("audit")
         self.assertIn("%s works on superseded revision 1" % inv, out)
-        e.ok("cancel", inv, "--stopped", "yes")
+        e.ok("cancel", inv, "--stopped", "yes", "--evidence", "TaskStop: stopped")  # rc.3: a stop needs its evidence
         self.assertEqual(e.T("audit")[0], 0)
 
 
@@ -2397,7 +2406,7 @@ class Migration(LedgerTestCase):
     def test_manifests_and_layout_agree(self):
         plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(set(plugin), {"name", "version", "description", "author", "keywords"})
-        self.assertEqual(plugin["version"], "1.0.0-rc.2")
+        self.assertEqual(plugin["version"], "1.0.0-rc.4")
         layout, _, market, entry = find_marketplace(PLUGIN)
         if layout == "development":  # the dev-only manifest publishes just this folder
             self.assertEqual([(p["name"], p["source"]) for p in market["plugins"]], [("agent-core", "./")])
@@ -2458,6 +2467,8 @@ class Distillation(LedgerTestCase):
         headings = {
             "quality.md": (refs / "references" / "quality.md").read_text(encoding="utf-8"),
             "gates.md": (refs / "references" / "gates.md").read_text(encoding="utf-8"),
+            "checks.md": (refs / "references" / "checks.md").read_text(encoding="utf-8"),
+            "verification.md": (refs / "references" / "verification.md").read_text(encoding="utf-8"),
             "task-ledger": (refs / "SKILL.md").read_text(encoding="utf-8"),
         }
         headings = {k: [h.strip() for h in re.findall(r"^#+ (.+)$", v, re.M)] for k, v in headings.items()}
@@ -2466,7 +2477,7 @@ class Distillation(LedgerTestCase):
         # the first changing task; its pointers are checked like the agents' own
         for agent in sorted((PLUGIN / "agents").glob("*.md")) + [refs / "references" / "dispatch.md"]:
             text = agent.read_text(encoding="utf-8")
-            for doc, name in re.findall(r'(quality\.md|gates\.md|task-ledger)(?:,\s*| describes \(| allows \(| \()'
+            for doc, name in re.findall(r'(quality\.md|gates\.md|checks\.md|verification\.md|task-ledger)(?:,\s*| describes \(| allows \(| \()'
                                         r'"([^"]{1,80})"', text):
                 name = " ".join(name.split())
                 found += 1
@@ -3930,7 +3941,7 @@ class ContextBudget(unittest.TestCase):
         for text in ("outside the current project", "a pull request, never to its", "hook", "gates.md"):
             self.assertIn(" ".join(text.split()), " ".join(observer.split()), text)
         _, judge = frontmatter(PLUGIN / "agents" / "judge.md")
-        self.assertIn("gates.md", judge)
+        self.assertIn("checks.md", judge)  # rc.4: the Judge's part of gates.md moved there
         _, devops = frontmatter(PLUGIN / "agents" / "devops.md")
         self.assertIn("read policy denies", " ".join(devops.split()))
         for name, skills in (("executor", ["agent-core:operating-rules"]),
@@ -3941,8 +3952,8 @@ class ContextBudget(unittest.TestCase):
 
     def test_the_concierge_keeps_its_safeguards_while_the_procedure_waits_for_a_changing_task(self):
         body = " ".join(frontmatter(PLUGIN / "agents" / "concierge.md")[1].split())
-        self.assertIn("`.../references/dispatch.md` (a fast read-only answer needs none of them, a light task only "
-                      "dispatch.md). If they cannot be read, stop", body)
+        self.assertIn("`.../references/verification.md` (gates.md too for a gated or risky task; a fast read-only "
+                      "answer needs none, a light task dispatch.md and checks.md). If they cannot be read, stop", body)
         for text in ("No change is done without the Judge's `VERDICT: APPROVED`", "never the Builder's report or "
                      "claims, your summary or an earlier verdict", "cleared by the Observer in SAFETY",
                      "after `T show-review ID`", "`T verify-go ID --send`", "never turn a REJECTED into an APPROVED",
@@ -4405,7 +4416,8 @@ class CommandReference(unittest.TestCase):
         skill = PLUGIN / "skills" / "task-ledger"
         files = [PLUGIN / "agents" / "concierge.md", PLUGIN / "agents" / "executor.md", skill / "SKILL.md",
                  skill / "references" / "dispatch.md", skill / "references" / "quality.md",
-                 skill / "references" / "gates.md"]
+                 skill / "references" / "gates.md", skill / "references" / "checks.md",
+                 skill / "references" / "verification.md", skill / "references" / "ledger-reference.md"]
         seen = 0
         for f in files:
             text = f.read_text(encoding="utf-8").replace("\\|", "|")
@@ -4433,6 +4445,1307 @@ class CommandReference(unittest.TestCase):
             self.assertIn("no intent record U7", err + out)
         finally:
             e.close()
+
+
+# ---------- 1.0.0-rc.3 Orchestration reliability (docs/decisions/0019) ----------
+# Synthetic fixtures only. These tests prove what the ledger records and refuses; they do not prove how Claude Code
+# itself stops an agent (docs/live-validation-rc3.md covers that by hand).
+
+QA = PLUGIN / "lib" / "agentcore_qa.py"
+
+
+def qa_module():
+    sys.path.insert(0, str(PLUGIN / "lib"))
+    try:
+        import agentcore_qa
+    finally:
+        sys.path.remove(str(PLUGIN / "lib"))
+    return agentcore_qa
+
+
+def isolation_record(**over):
+    import datetime as _dt
+    rec = {"environment": {"id": "qa-container-1", "kind": "container", "original_project": "/work/site",
+                           "workdir": "/tmp/qa-copy"},
+           "network": {"mechanism": "container-network-none", "layers": ["mail driver array"]},
+           "probes": [{"path": p, "target_kind": "controlled", "control": "reachable", "observed": "blocked",
+                       "evidence": "a1/logs/probe-%s.txt" % p}
+                      for p in ("app-http", "queue", "browser", "http-client", "webhook", "mail", "subprocess")],
+           "uncovered": [], "not_applicable": {},
+           "data": {"database": "qa_synthetic", "original_database": "site_prod_copy", "synthetic": True,
+                    "seeders_checked": True, "real_accounts_found": False},
+           "storage": {k: "/tmp/qa-copy/storage/" + k for k in ("uploads", "logs", "cache", "views", "sessions", "tmp")},
+           "verified_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds")}
+    rec.update(over)
+    return rec
+
+
+class Rc3Lifecycle(LedgerTestCase):
+    def test_turn_limit_is_not_a_confirmed_stop(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        out = e.ok("finish", inv, "--status", "max_turns")
+        self.assertIn("UNCONFIRMED END", out)
+        self.assertEqual(e.show()["invocations"][0]["stop"], "unconfirmed")
+        b = json.loads(e.ok("budget"))
+        self.assertEqual(b["hard_limits_enforced_by_the_ledger"]["not_confirmed_stopped"], [inv])
+        e.ok("set", "T1", "failed", "--result", "turn limit before the change was complete")
+        e.ok("set", "T1", "pending", "--hypothesis", "smaller scope", "--expect", "finishes in budget")
+        code, _, err = e.T("set", "T1", "dispatched")
+        self.assertEqual(code, 2)
+        self.assertIn("may still be running", err)
+        self.assertEqual(e.show()["attempts"], 1, "a refused dispatch uses no attempt")
+        self.assertIn("CANCELLATION UNCONFIRMED", e.ok("status"))
+
+    def test_cancellation_unconfirmed_blocks_conflicting_work_but_not_independent_work(self):
+        e = self.env.start("strict")
+        e.task("T1", ("a.txt says a",), "--file", "src/a.txt")
+        e.ok("add-task", "T2", "--title", "Overlapping", "--instructions", "edit src", "--accept", "x",
+             "--file", "src")
+        e.ok("add-task", "T3", "--title", "Independent", "--instructions", "edit docs", "--accept", "y",
+             "--file", "docs/readme.md")
+        for tid in ("T1", "T2", "T3"):
+            e.ok("set", tid, "dispatched")
+        old = e.invoke("T1", "executor")
+        code, _, err = e.T("cancel", old, "--stopped", "yes")
+        self.assertEqual(code, 1, "no stop confirmation without evidence")
+        self.assertIn("--evidence", err)
+        e.ok("cancel", old, "--stopped", "no")
+        code, _, err = e.T("invoke", "T2", "--role", "executor")
+        self.assertEqual(code, 2)
+        self.assertIn("shared paths", err)
+        e.invoke("T3", "executor")  # genuinely independent work continues
+        code, _, err = e.T("evidence", "T1")
+        self.assertEqual(code, 1)
+        self.assertIn("not confirmed stopped", err)
+
+    def test_confirmed_stop_allows_a_bounded_retry_and_keeps_the_record(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        code, _, _ = e.T("confirm-stop", inv, "--evidence", "x")
+        self.assertEqual(code, 1, "a running invocation is finished or cancelled, not confirmed")
+        e.ok("finish", inv, "--status", "max_turns", "--confirmed", "TaskStop: Task a1 is not running (status: completed)")
+        e.ok("set", "T1", "failed", "--result", "turn limit")
+        e.ok("set", "T1", "pending", "--hypothesis", "split the edit", "--expect", "completes")
+        e.ok("set", "T1", "dispatched")
+        rec = e.show()["invocations"][0]
+        self.assertEqual((rec["status"], rec["stop"]), ("max_turns", "confirmed"))
+        self.assertIn("status: completed", rec["stop_evidence"])
+
+    def test_late_result_cannot_overwrite_a_newer_accepted_result(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        old = e.invoke("T1", "executor")
+        e.ok("cancel", old, "--stopped", "yes", "--evidence", "TaskStop: task stopped")
+        e.ok("set", "T1", "failed", "--result", "superseded by a smaller plan")
+        e.ok("set", "T1", "pending", "--hypothesis", "smaller plan", "--expect", "passes")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.write("hello.txt", "hello world")
+        e.ok("finish", inv, "--status", "completed")
+        e.evidence("T1")
+        self.assertEqual(judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok"], "APPROVED")[0], 0)
+        e.ok("set", "T1", "done")
+        code, out, _ = e.T("finish", old, "--status", "completed")
+        self.assertEqual(code, 3)
+        self.assertIn("STALE", out)
+        self.assertIn("stop confirmation was wrong", out)
+        t = e.show()
+        self.assertEqual((t["status"], t["judge"][-1]["verdict"]), ("done", "APPROVED"))
+        self.assertTrue(t["invocations"][0]["late_result"])
+        code, out, _ = e.T("audit")
+        self.assertIn("that confirmation was wrong", out)
+
+    def test_records_from_rc2_keep_their_meaning(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.ok("finish", inv, "--status", "max_turns", "--confirmed", "completion notification: output marked partial")
+        ledger = Path(e.ledger)
+        rows = [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines() if x.strip()]
+        for k in ("stop", "stop_evidence", "stop_at", "stop_kind", "stop_response"):
+            rows[0]["invocations"][0].pop(k, None)  # an rc.2 record: max_turns, no stop field
+        ledger.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        e.ok("set", "T1", "failed", "--result", "turn limit")
+        e.ok("set", "T1", "pending", "--hypothesis", "smaller", "--expect", "completes")
+        e.ok("set", "T1", "dispatched")  # an rc.2 max_turns stays an end, as rc.2 read it
+        b = json.loads(e.ok("budget"))
+        self.assertEqual(b["hard_limits_enforced_by_the_ledger"]["not_confirmed_stopped"], [])
+
+
+class Rc3Resources(LedgerTestCase):
+    def test_attempts_have_separate_workspaces_and_evidence(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        a1 = Path(e.ok("workspace", "T1", "--attempt", "1").splitlines()[0])
+        self.assertTrue((a1 / "tmp").is_dir() and (a1 / "OWNER.json").is_file())
+        (a1 / "screenshot-home.txt").write_text("attempt 1", encoding="utf-8")
+        e.ok("finish", inv, "--status", "failed")
+        e.ok("set", "T1", "failed", "--result", "server did not start")
+        e.ok("set", "T1", "pending", "--hypothesis", "use port 8002", "--expect", "server starts")
+        e.ok("set", "T1", "dispatched")
+        code, _, err = e.T("workspace", "T1", "--attempt", "1")
+        self.assertEqual(code, 3, "a stale attempt gets no workspace")
+        inv2 = e.invoke("T1", "executor")
+        a2 = Path(e.ok("workspace", "T1", "--attempt", "2").splitlines()[0])
+        self.assertNotEqual(a1, a2)
+        (a2 / "screenshot-home.txt").write_text("attempt 2", encoding="utf-8")
+        (a2 / "data" / "qa.sqlite").write_bytes(b"x" * 10)
+        e.write("hello.txt", "hello world")
+        e.ok("finish", inv2, "--status", "completed")
+        text = Path(e.ok("evidence", "T1").splitlines()[0]).read_text(encoding="utf-8")
+        self.assertIn("a2/screenshot-home.txt", text)
+        self.assertNotIn("a1/screenshot-home.txt", text)
+        self.assertIn("other attempts' workspaces: 2 file(s)", text)
+        self.assertIn("scratch (tmp/, data/): 1 file(s)", text)
+
+    def test_ownership_prevents_cleanup_of_another_attempts_resources(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        old = e.invoke("T1", "executor")
+        e.ok("claim", "T1", "--attempt", "1", "--kind", "port", "--value", "8001")
+        code, _, err = e.T("claim", "T1", "--attempt", "1", "--kind", "credential", "--value",
+                           "password=Sup3rSecretValue!")
+        self.assertEqual(code, 1, "a credential is claimed by name, never by its secret")
+        e.ok("cancel", old, "--stopped", "no")
+        e.ok("set", "T1", "failed", "--result", "server hung")
+        e.ok("set", "T1", "pending", "--hypothesis", "fresh server", "--expect", "responds")
+        e.ok("confirm-stop", old, "--evidence", "/tasks: agent stopped")
+        e.ok("set", "T1", "dispatched")
+        e.invoke("T1", "executor")
+        code, out, err = e.T("owns", "T1", "--attempt", "1", "--kind", "port", "--value", "8001")
+        self.assertEqual(code, 2, "a stale Builder owns nothing")
+        e.ok("claim", "T1", "--attempt", "2", "--kind", "port", "--value", "8001")  # released with attempt 1
+        self.assertEqual(e.T("owns", "T1", "--attempt", "2", "--kind", "port", "--value", "8001")[0], 0)
+        self.assertEqual(e.T("owns", "T1", "--attempt", "2", "--kind", "port", "--value", "9000")[0], 2)
+
+    def test_live_claim_of_another_task_blocks_a_second_claim(self):
+        e = self.env.start("strict")
+        e.task("T1")
+        e.ok("add-task", "T2", "--title", "Other", "--instructions", "x", "--accept", "x")
+        for tid in ("T1", "T2"):
+            e.ok("set", tid, "dispatched")
+            e.invoke(tid, "executor")
+        e.ok("claim", "T1", "--attempt", "1", "--kind", "database", "--value", "qa_synthetic")
+        code, _, err = e.T("claim", "T2", "--attempt", "1", "--kind", "database", "--value", "QA_synthetic")
+        self.assertEqual(code, 2)
+        self.assertIn("belongs to T1 attempt 1", err)
+
+    def test_process_identity_is_checked_not_just_the_pid(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        e.invoke("T1", "executor")
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        try:
+            out = e.ok("claim", "T1", "--attempt", "1", "--kind", "process", "--value", "qa server",
+                       "--pid", str(proc.pid))
+            if "UNAVAILABLE" in out:
+                self.skipTest("this platform gives no process start time")
+            self.assertEqual(e.T("owns", "T1", "--attempt", "1", "--kind", "process", "--value", "qa server")[0], 0)
+        finally:
+            proc.kill()
+            proc.wait()
+        code, out, _ = e.T("owns", "T1", "--attempt", "1", "--kind", "process", "--value", "qa server")
+        self.assertEqual(code, 2)
+        self.assertIn("no longer running", out)
+
+
+class Rc3Verdicts(LedgerTestCase):
+    def setUp(self):
+        super().setUp()
+        e = self.env.start("standard")
+        e.task("T1")
+        built(e)
+
+    def report(self, lines, verdict="APPROVED"):
+        return report_with("T1", self.env.show(), lines, verdict)
+
+    def test_no_stage2_field_and_explicit_none_forms_are_accepted(self):
+        e = self.env
+        code, _, err = judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok", "STAGE2: none read"], "APPROVED")
+        self.assertEqual(code, 0, err)  # the observed case
+        self.assertTrue(e.show()["judge"][-1]["stage2_none"])
+        e.ok("set", "T1", "done")
+        for form in ("STAGE2: none", "STAGE2: None.", "STAGE2: not read"):
+            self.assertTrue(re.match(r"^STAGE2:\s*(none|none read|nothing read|not read|n/a)\s*\.?\s*$", form, re.I))
+
+    def test_absent_stage2_is_valid(self):
+        code, _, err = judged(self.env, "T1", ["C1: PASS - ok", "C2: PASS - ok"], "APPROVED")
+        self.assertEqual(code, 0, err)
+
+    def test_valid_stage2_concern_and_reference(self):
+        e = self.env
+        code, _, err = judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok",
+                                        "STAGE2: builder/T1-a1-1.md - the diff names a file nobody explained"],
+                              "APPROVED")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(e.show()["judge"][-1]["stage2"][0]["path"], "builder/T1-a1-1.md")
+
+    def test_malformed_stage2_is_kept_and_a_format_only_correction_records_it(self):
+        e = self.env
+        lines = ["C1: PASS - ok", "C2: PASS - ok", "STAGE2: builder/T1-a1-1.md (checked the claims)"]
+        code, _, err = judged(e, "T1", lines, "APPROVED")
+        self.assertEqual(code, 1)
+        self.assertIn("kept as R1", err)
+        self.assertIn("record-judge T1 --corrects R1", err)
+        r1 = e.show()["judge_refused"][0]
+        original = self.report(lines)
+        self.assertEqual(Path(r1["path"]).read_text(encoding="utf-8"), original[:-1],  # less the heredoc's line break
+                         "the Judge's response is preserved verbatim")
+        # a "correction" that changes meaning is refused: the verdict word
+        changed = original.replace("VERDICT: APPROVED", "VERDICT: REJECTED")
+        code, _, err = e.T("record-judge", "T1", "--corrects", "R1", stdin=changed)
+        self.assertEqual(code, 1)
+        self.assertIn("not a format-only correction", err)
+        # and a changed finding text
+        code, _, err = e.T("record-judge", "T1", "--corrects", "R1",
+                           stdin=original.replace("checked the claims", "checked nothing"))
+        self.assertEqual(code, 1)
+        fixed = original.replace("T1-a1-1.md (checked the claims)", "T1-a1-1.md - checked the claims")
+        code, out, err = e.T("record-judge", "T1", "--corrects", "R1", stdin=fixed)
+        self.assertEqual(code, 0, err)
+        j = e.show()["judge"][-1]
+        self.assertEqual((j["verdict"], j["format_corrected"]["of"]), ("APPROVED", "R1"))
+        self.assertEqual(e.T("record-judge", "T1", "--corrects", "R1", stdin=fixed)[0], 3)
+        e.ok("set", "T1", "done")
+
+    def test_malformed_finding_is_substantive_and_needs_a_fresh_review(self):
+        e = self.env
+        lines = ["C1: FAIL - wrong text", "C2: PASS - ok", "FINDING: F1 | C1 | functional-defect | blocking"]
+        code, _, err = judged(e, "T1", lines, "REJECTED")
+        self.assertEqual(code, 1)
+        fixed = self.report(lines, "REJECTED")
+        code, _, err = e.T("record-judge", "T1", "--corrects", "R1", stdin=fixed)
+        self.assertEqual(code, 2)
+        self.assertIn("fresh review", err)
+        inv = e.invoke("T1", "judge")  # the one fresh review on the same evidence
+        self.assertEqual(e.show()["invocations"][-1]["resubmission_of"], "inv-2")
+        e.ok("finish", inv, "--status", "completed")
+        code, _, err = e.T("record-judge", "T1", stdin=self.report(
+            ["C1: FAIL - wrong text", "C2: PASS - ok",
+             "FINDING: F1 | C1 | functional-defect | high | blocking | hello.txt:1 | says hello | fix: say hello world"],
+            "REJECTED"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(e.show()["judge"][-1]["verdict"], "REJECTED", "a REJECTED is never turned into APPROVED")
+        code, _, err = e.T("invoke", "T1", "--role", "judge")
+        self.assertEqual(code, 2)
+
+    def test_incorrect_binding_and_conflicting_verdicts_are_refused(self):
+        e = self.env
+        t = e.show()
+        inv = e.invoke("T1", "judge")
+        e.ok("finish", inv, "--status", "completed")
+        wrong = "C1: PASS - ok\nC2: PASS - ok\nBINDING: task=T1 attempt=1 criteria=%s evidence=%s\nVERDICT: APPROVED\n" \
+                % (t["criteria_sha256"][:12], "0" * 12)
+        code, _, err = e.T("record-judge", "T1", stdin=wrong)
+        self.assertEqual(code, 3)
+        self.assertIn("STALE", err)
+        both = self.report(["C1: PASS - ok", "C2: PASS - ok", "VERDICT: REJECTED"], "APPROVED")
+        code, _, err = e.T("record-judge", "T1", stdin=both)
+        self.assertEqual(code, 1)
+        self.assertIn("conflicting VERDICT lines", err)
+        self.assertNotIn("judge", e.show(), "nothing is recorded as a verdict")
+        refused = e.show()["judge_refused"]
+        self.assertEqual([r["kind"] for r in refused], ["stale", "invalid"])
+        self.assertTrue(refused[1]["substantive"])
+
+    def test_turn_limited_judge_cannot_approve(self):
+        e = self.env
+        inv = e.invoke("T1", "judge")
+        e.ok("finish", inv, "--status", "max_turns", "--confirmed", "output marked partial")
+        code, _, err = e.T("record-judge", "T1", stdin=self.report(["C1: PASS - ok", "C2: PASS - ok"]))
+        self.assertEqual(code, 1)
+        self.assertIn("did not complete", err)
+
+
+class Rc3Closure(LedgerTestCase):
+    def test_failed_verdict_registration_prevents_successful_closure(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        built(e)
+        code, _, _ = judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok", "STAGE2: builder/x.md"], "APPROVED")
+        self.assertEqual(code, 1)
+        code, _, err = e.T("close", "--reason", "all done")  # what a chained `record-judge ...; close` did
+        self.assertEqual(code, 2)
+        self.assertIn("not recorded", err)
+        code, _, err = e.T("close", "--as", "completed", "--reason", "all done")
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(e.ok("summary"))["outcome"], "unresolved")
+        self.assertIn("refused", e.T("audit")[1])
+
+    def test_an_incomplete_session_can_be_suspended_resumed_or_cancelled_on_purpose(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        e.invoke("T1", "executor")
+        out = e.ok("close", "--as", "suspended", "--reason", "user stops for today")
+        self.assertIn("SUSPENDED", out)
+        b = json.loads((Path(e.ledger).parent / "budget.json").read_text(encoding="utf-8"))
+        self.assertEqual(b["suspended"]["tasks"], {"T1": "dispatched"})
+        self.assertTrue(b["suspended"]["unresolved"])
+        code, _, err = e.T("invoke", "T1", "--role", "judge")
+        self.assertEqual(code, 2)
+        self.assertIn("suspended", err)
+        self.assertEqual(e.T("resume", "--user", "")[0], 1, "resuming needs the user's words")
+        e.ok("resume", "--user", "continue where we stopped")
+        out = e.ok("close", "--as", "cancelled", "--reason", "the user cancelled")
+        self.assertIn("CANCELLED", out)
+        self.assertEqual(json.loads(e.ok("summary"))["outcome"], "cancelled")
+
+    def test_completed_only_when_everything_is_done(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.attempt("T1", "hello world")
+        e.ok("set", "T1", "done")
+        out = e.ok("close", "--as", "completed", "--reason", "finished")
+        self.assertIn("COMPLETED", out)
+
+
+class Rc3Observer(LedgerTestCase):
+    def risky(self):
+        e = self.env.start("strict")
+        e.task("T1", ("hello.txt says hello world",), "--risky")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "planner")
+        e.ok("finish", inv, "--status", "completed")
+        return e
+
+    def test_stalled_review_never_becomes_clear_and_recovers_once(self):
+        e = self.risky()
+        obs = e.invoke("T1", "observer")
+        e.ok("finish", obs, "--status", "max_turns")
+        code, _, err = e.T("record-observer", "T1", "--mode", "safety", stdin="Partial notes\nOBSERVER: CLEAR\n")
+        self.assertEqual(code, 1)
+        self.assertIn("never becomes a clearance", err)
+        self.assertEqual(e.show()["observer_refused"][0]["kind"], "invalid")
+        code, _, err = e.T("invoke", "T1", "--role", "observer")
+        self.assertEqual(code, 2)
+        self.assertIn("--recovery", err)
+        code, _, err = e.T("invoke", "T1", "--role", "observer", "--recovery", "brief cut to one question")
+        self.assertEqual(code, 2, "not before the stalled review is confirmed stopped")
+        e.ok("confirm-stop", obs, "--evidence", "/tasks: status completed")
+        rec = e.ok("invoke", "T1", "--role", "observer", "--recovery", "brief cut to the migration step only")
+        self.assertIn("bounded recovery", rec)
+        inv = re.search(r"INVOCATION (inv-\d+)", rec).group(1)
+        e.ok("finish", inv, "--status", "completed")
+        e.ok("record-observer", "T1", "--mode", "safety", stdin="Plan stays in hello.txt\nOBSERVER: CLEAR\n")
+        code, _, err = e.T("invoke", "T1", "--role", "observer", "--recovery", "again")
+        self.assertEqual(code, 2)
+        self.assertEqual([i.get("purpose") for i in e.show()["invocations"]], ["planning", "safety", "recovery"])
+
+    def test_a_valid_denial_is_binding(self):
+        e = self.risky()
+        obs = e.invoke("T1", "observer")
+        e.ok("finish", obs, "--status", "completed")
+        e.ok("record-observer", "T1", "--mode", "safety", stdin="Deletes the uploads folder\nOBSERVER: BLOCK - too wide\n")
+        code, _, err = e.T("invoke", "T1", "--role", "observer", "--recovery", "ask again")
+        self.assertEqual(code, 2)
+        self.assertIn("binding", err)
+
+    def test_conditional_clearance_holds_only_when_its_condition_does(self):
+        e = self.risky()
+        obs = e.invoke("T1", "observer")
+        e.ok("finish", obs, "--status", "completed")
+        code, _, err = e.T("record-observer", "T1", "--mode", "safety", stdin="OBSERVER: CLEAR IF the moon is full\n")
+        self.assertEqual(code, 1)
+        self.assertIn("cannot be checked", err)
+
+    def test_conditional_clear_with_isolation(self):
+        e = self.env.start("strict")
+        e.task("T1", ("hello.txt says hello world",), "--risky")
+        e.ok("set", "T1", "dispatched")
+        e.ok("finish", e.invoke("T1", "planner"), "--status", "completed")
+        obs = e.invoke("T1", "observer")
+        e.ok("finish", obs, "--status", "completed")
+        e.ok("record-observer", "T1", "--mode", "safety",
+             stdin="Live form submission\nOBSERVER: CLEAR IF isolation-verified\n")
+        code, _, err = e.T("invoke", "T1", "--role", "executor")
+        self.assertEqual(code, 2)
+        self.assertIn("conditional", err)
+
+
+class Rc3Dependencies(LedgerTestCase):
+    def test_independent_tasks_continue_when_an_unrelated_task_fails(self):
+        e = self.env.start("strict")
+        e.ok("add-task", "T1", "--title", "PHPUnit", "--instructions", "run the suite", "--accept", "suite passes")
+        e.ok("add-task", "T2", "--title", "Contact form submission", "--instructions", "submit", "--accept", "x",
+             "--depends-on", "T1:safety")
+        e.ok("add-task", "T3", "--title", "Public pages and translations", "--instructions", "visit pages",
+             "--accept", "y", "--after", "T1")
+        e.ok("add-task", "T4", "--title", "SEO tags", "--instructions", "inspect", "--accept", "z",
+             "--depends-on", "T3:evidence")
+        code, _, err = e.T("add-task", "T5", "--title", "x", "--instructions", "x", "--accept", "x",
+                           "--depends-on", "T1:preferred")
+        self.assertEqual(code, 1)
+        ready = [t["id"] for t in json.loads(e.ok("ready"))]
+        self.assertEqual(ready, ["T1", "T3"], "a preferred order never blocks; T3 is listed after T1")
+        e.ok("set", "T1", "stopped", "--result", "PHPUnit stopped by the user")
+        self.assertEqual([t["id"] for t in json.loads(e.ok("ready"))], ["T3"])
+        s = json.loads(e.ok("summary"))
+        self.assertEqual(list(s["dependency_blocked"]), ["T2"])
+        self.assertIn("(safety) is stopped", s["dependency_blocked"]["T2"][0])
+        self.assertIn("T2 cannot run", e.T("audit")[1])
+        self.assertEqual(e.show("T2")["dependency_kinds"], {"T1": "safety"})
+
+
+class Rc3Isolation(LedgerTestCase):
+    def test_unverified_isolation_cannot_be_marked_verified(self):
+        qa = qa_module()
+        self.assertEqual(qa.check_isolation(isolation_record())[0], "VERIFIED")
+        proxy = isolation_record(network={"mechanism": "proxy-only"})
+        self.assertEqual(qa.check_isolation(proxy)[0], "UNVERIFIED")
+        app = isolation_record(network={"mechanism": "app-config"})
+        self.assertEqual(qa.check_isolation(app)[0], "UNVERIFIED")
+        rec = isolation_record()
+        rec["probes"][0]["observed"] = "dns-failure"
+        v, problems, _ = qa.check_isolation(rec)
+        self.assertEqual(v, "UNVERIFIED")
+        self.assertTrue(any("does not resolve" in p for p in problems))
+        rec = isolation_record()
+        rec["probes"][5]["control"] = "not checked"
+        self.assertEqual(qa.check_isolation(rec)[0], "UNVERIFIED")
+        rec = isolation_record()
+        rec["probes"][1]["observed"] = "reachable"
+        self.assertEqual(qa.check_isolation(rec)[0], "UNVERIFIED")
+        rec = isolation_record()
+        rec["probes"][2]["target_kind"] = "external"
+        self.assertEqual(qa.check_isolation(rec)[0], "UNVERIFIED")
+        rec = isolation_record()
+        rec["storage"]["uploads"] = "/work/site/storage/app/public"
+        self.assertEqual(qa.check_isolation(rec)[0], "UNVERIFIED")
+        rec = isolation_record()
+        rec["data"]["database"] = "site_prod_copy"
+        self.assertEqual(qa.check_isolation(rec)[0], "UNVERIFIED")
+        rec = isolation_record(verified_at="2020-01-01T00:00:00+00:00")
+        self.assertEqual(qa.check_isolation(rec)[0], "UNVERIFIED")
+        rec = isolation_record()
+        rec["probes"] = rec["probes"][:-1]
+        self.assertEqual(qa.check_isolation(rec)[0], "PARTIAL")
+        rec["not_applicable"] = {"subprocess": "the tests start no subprocess"}
+        self.assertEqual(qa.check_isolation(rec)[0], "VERIFIED")
+
+    def test_live_tests_wait_for_a_judge_approved_verified_record(self):
+        e = self.env.start("strict")
+        e.task("T1", ("isolation record is VERIFIED",))
+        e.ok("add-task", "T2", "--title", "Submit the contact form", "--instructions", "live test",
+             "--accept", "the form stores a synthetic message", "--depends-on", "T1:safety", "--requires-isolation")
+        code, _, err = e.T("add-task", "T3", "--title", "x", "--instructions", "x", "--accept", "x",
+                           "--requires-isolation", "--depends-on", "T1")
+        self.assertEqual(code, 0, err)
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        art = Path(e.ok("workspace", "T1", "--attempt", "1").splitlines()[0])
+        (art / "isolation.json").write_text(json.dumps(isolation_record(network={"mechanism": "proxy-only"})),
+                                            encoding="utf-8")
+        out = e.ok("isolation", "T1", "--file", str(art / "isolation.json"))
+        self.assertIn("ISOLATION: UNVERIFIED", out)
+        (art / "isolation.json").write_text(json.dumps(isolation_record()), encoding="utf-8")
+        self.assertIn("ISOLATION: VERIFIED", e.ok("isolation", "T1", "--file", str(art / "isolation.json")))
+        e.ok("finish", inv, "--status", "completed")
+        e.evidence("T1")
+        # VERIFIED but not yet Judge-approved: still no live tests
+        tasks = [json.loads(x) for x in Path(e.ledger).read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertTrue(any(r["verdict"] == "VERIFIED" for r in tasks[0]["isolation"]))
+        self.assertEqual(judged(e, "T1", ["C1: PASS - record checked"], "APPROVED")[0], 0)
+        e.ok("set", "T1", "done")
+        e.ok("set", "T2", "dispatched")
+        (art / "isolation.json").write_text(json.dumps(isolation_record(uncovered=["queue"])), encoding="utf-8")
+        code, _, err = e.T("set", "T3", "dispatched")
+        self.assertEqual(code, 2, "a record changed after its check counts for nothing")
+        self.assertIn("CHANGED", err)
+
+    def test_dispatch_without_isolation_is_refused_and_fast_light_refuse_it(self):
+        e = self.env.start("standard")
+        e.ok("add-task", "T1", "--title", "Live", "--instructions", "x", "--accept", "x", "--requires-isolation")
+        code, _, err = e.T("set", "T1", "dispatched")
+        self.assertEqual(code, 2)
+        self.assertIn("isolation", err)
+        self.assertEqual(e.show()["attempts"], 0)
+        f = Env()
+        try:
+            f.start("fast")
+            self.assertEqual(f.T("add-task", "T1", "--title", "x", "--instructions", "x", "--accept", "x",
+                                 "--requires-isolation")[0], 2)
+        finally:
+            f.close()
+
+    def test_unexpected_writes_in_the_original_project_block_done(self):
+        e = self.env.start("standard")
+        e.write("hello.txt", "hello")
+        e.ok("add-task", "T1", "--title", "Live", "--instructions", "x", "--accept", "x")
+        # a passing isolation is simulated by a done isolation task with a VERIFIED record
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        art = Path(e.ok("workspace", "T1", "--attempt", "1").splitlines()[0])
+        (art / "iso.json").write_text(json.dumps(isolation_record()), encoding="utf-8")
+        e.ok("isolation", "T1", "--file", str(art / "iso.json"))
+        e.ok("finish", inv, "--status", "completed")
+        e.evidence("T1")
+        judged(e, "T1", ["C1: PASS - ok"], "APPROVED")
+        e.ok("set", "T1", "done")
+        e.ok("add-task", "T2", "--title", "Submit", "--instructions", "x", "--accept", "x", "--requires-isolation",
+             "--file", "qa-output")
+        e.ok("set", "T2", "dispatched")
+        inv = e.invoke("T2", "executor")
+        (e.project / "storage").mkdir()
+        (e.project / "storage" / "upload.jpg").write_text("synthetic", encoding="utf-8")
+        e.ok("finish", inv, "--status", "completed")
+        package = e.ok("evidence", "T2")
+        judged(e, "T2", ["C1: PASS - ok"], "APPROVED")
+        code, _, err = e.T("set", "T2", "done")
+        self.assertEqual(code, 1)
+        self.assertIn("storage/upload.jpg", err)
+
+
+class Rc3EnvChecks(unittest.TestCase):
+    def test_pre_authorized_environment_checks(self):
+        qa = qa_module()
+        for ok in ("php --version", "node -v", "where php", "command -v node", "npx --no-install playwright --version",
+                   "npx --no-install playwright install --dry-run chromium", "Get-NetTCPConnection -LocalPort 8000 "
+                   "-State Listen", "php -m", "vendor/bin/phpunit --version"):
+            self.assertEqual(qa.classify_env_check(ok)[0], "ALLOWED", ok)
+        for bad in ("cat .env", "php -i", "env", "printenv", "npx playwright install chromium", "php --version && ls",
+                    "ls ~/.ssh", "type C:\\Users\\x\\.aws\\credentials", "rm -rf storage", "php artisan migrate",
+                    "curl https://example.com", "dir ..\\other-project"):
+            self.assertEqual(qa.classify_env_check(bad)[0], "REFUSED", bad)
+
+    def test_add_task_records_only_allowed_checks(self):
+        e = Env()
+        try:
+            e.start("standard")
+            code, _, err = e.T("add-task", "T1", "--title", "x", "--instructions", "x", "--accept", "x",
+                               "--env-check", "cat .env")
+            self.assertEqual(code, 1)
+            e.ok("add-task", "T1", "--title", "x", "--instructions", "x", "--accept", "x",
+                 "--env-check", "php --version", "--env-check", "npx --no-install playwright --version")
+            self.assertEqual(e.show()["env_checks"], ["php --version", "npx --no-install playwright --version"])
+        finally:
+            e.close()
+
+
+class Rc3Matrix(unittest.TestCase):
+    HEAD = "id,status,evidence,evidence_type,reviewed,severity,notes\n"
+
+    def check(self, body, previous=None, **kw):
+        d = Path(tempfile.mkdtemp(prefix="agentcore-matrix-"))
+        try:
+            (d / "m.csv").write_text(self.HEAD + body, encoding="utf-8")
+            prev = None
+            if previous is not None:
+                prev = d / "p.csv"
+                prev.write_text(self.HEAD + previous, encoding="utf-8")
+            (d / "ev").mkdir()
+            (d / "ev" / "home.png").write_bytes(b"x")
+            return qa_module().check_matrix(d / "m.csv", prev, evidence_root=d / "ev", **kw)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_source_and_runtime_evidence_stay_distinct(self):
+        r = self.check("S1,PASS_RUNTIME,home.png,runtime,judge,,\n"
+                       "S2,SOURCE_VERIFIED,app/Http/Kernel.php,source,sample,,\n"
+                       "S3,PASS_RUNTIME,app/routes.php,source,no,,\n"
+                       "S4,SOURCE_VERIFIED,home.png,runtime,no,,\n"
+                       "S5,RUNTIME_UNREVIEWED,home.png,runtime,judge,,\n"
+                       "S6,BLOCKED,,,,,\n")
+        self.assertEqual(r["verdict"], "INCONSISTENT")
+        text = " ".join(r["problems"])
+        for sid in ("S3", "S4", "S5", "S6"):
+            self.assertIn("(%s)" % sid, text)
+        self.assertNotIn("(S1)", text)
+        self.assertIn("not an executed test", text)
+
+    def test_matrix_consistency_counts_diff_and_sample(self):
+        body = "".join("P%03d,PASS_RUNTIME,home.png,runtime,,,\n" % i for i in range(30))
+        body += "F1,FAIL_RUNTIME,home.png,runtime,judge,high,submit fails\nF2,FAIL_RUNTIME,home.png,runtime,judge,high," \
+                "submit fails\nX1,SOURCE_FINDING,app/x.php,source,no,critical,sql built from input\n" \
+                "N1,NOT_RUN,,,,,\nN2,NOT_APPLICABLE,,,,,no admin area\nP000,PASS_RUNTIME,home.png,runtime,,,\n" \
+                "Q1,PASS_RUNTIME,missing.png,runtime,,,\n"
+        r = self.check(body, previous="P000,PASS_RUNTIME,home.png,runtime,,,\nF1,PASS_RUNTIME,home.png,runtime,,,\n"
+                                      "OLD1,NOT_RUN,,,,,\n")
+        self.assertEqual(r["verdict"], "INCONSISTENT")
+        self.assertTrue(any("duplicate scenario id" in p for p in r["problems"]))
+        self.assertTrue(any("missing.png does not exist" in p for p in r["problems"]))
+        self.assertTrue(any("OLD1" in p for p in r["problems"]), "a scenario may not silently disappear")
+        self.assertEqual(r["diff"]["regressions"], ["F1"])
+        self.assertTrue(r["warnings"], "the same finding twice is flagged")
+        self.assertEqual(r["source_based_concerns"], ["X1"])
+        self.assertIn("F1", r["review"]["direct"])
+        self.assertEqual(len(r["review"]["sample"]), 10)
+        self.assertEqual(r["review"]["sample"], self.check(body)["review"]["sample"], "the sample is deterministic")
+        self.assertEqual(r["counts"]["PASS_RUNTIME"], 32)
+
+    def test_cli(self):
+        d = Path(tempfile.mkdtemp(prefix="agentcore-matrix-"))
+        try:
+            (d / "m.csv").write_text(self.HEAD + "S1,PASS_RUNTIME,run-1,runtime,judge,,\n", encoding="utf-8")
+            r = subprocess.run([sys.executable, "-I", "-B", str(QA), "matrix", "check", str(d / "m.csv")],
+                               capture_output=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(b"MATRIX: CONSISTENT", r.stdout)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class Rc3Budget(LedgerTestCase):
+    def test_final_review_reserve_is_kept(self):
+        e = self.env.start("standard")
+        e.ok("mode", "standard", "--reason", "x", "--limit", "max_invocations=4")
+        e.task("T1")
+        e.ok("add-task", "T2", "--title", "Other", "--instructions", "x", "--accept", "x")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.write("hello.txt", "hello world")
+        e.ok("finish", inv, "--status", "completed")
+        e.ok("add-task", "T3", "--title", "Third", "--instructions", "y", "--accept", "y")
+        e.ok("set", "T2", "dispatched")
+        e.invoke("T2", "executor")  # 4 - 1 = 3 left, needs 2, 1 owed: allowed
+        e.ok("set", "T3", "dispatched")
+        code, _, err = e.T("invoke", "T3", "--role", "executor")  # 2 left, needs 2, 2 owed
+        self.assertEqual(code, 2)
+        self.assertIn("reserved for the Judges owed to T1, T2", err)
+        e.evidence("T1")
+        self.assertEqual(judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok"], "APPROVED")[0], 0)
+        b = json.loads(e.ok("budget"))
+        self.assertEqual(b["invocations_by_purpose"], {"implementation": 2, "review": 1})
+        self.assertEqual(b["hard_limits_enforced_by_the_ledger"]["reserved_for_owed_judges"], ["T2"])
+
+
+class Rc3Plan(LedgerTestCase):
+    def test_continuation_reuses_done_work_and_never_bypasses_a_denial(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.attempt("T1", "hello world")
+        e.ok("set", "T1", "done")
+        e.ok("add-task", "T2", "--title", "Delete old uploads", "--instructions", "x", "--accept", "x", "--risky")
+        e.ok("set", "T2", "dispatched")
+        e.ok("finish", e.invoke("T2", "planner"), "--status", "completed")
+        e.ok("finish", e.invoke("T2", "observer"), "--status", "completed")
+        e.ok("record-observer", "T2", "--mode", "safety", stdin="OBSERVER: BLOCK - deletes customer uploads\n")
+        e.ok("set", "T2", "stopped", "--result", "blocked by the Observer")
+        e.ok("add-task", "T3", "--title", "Visual QA", "--instructions", "x", "--accept", "screens checked")
+        first = e.ledger
+        code, _, err = e.L("new", "--continues", first, "--user", "continue")
+        self.assertEqual(code, 2, "an open session is not continued")
+        e.ok("close", "--reason", "budget used for today")
+        code, _, err = e.L("new", "--continues", first)
+        self.assertEqual(code, 1)
+        code, out, err = e.L("new", "--continues", first, "--user", "please continue the remaining QA")
+        self.assertEqual(code, 0, err)
+        e.ledger = out.strip().splitlines()[-1]
+        self.assertNotEqual(e.ledger, first)
+        meta = json.loads((Path(e.ledger).parent / "session.json").read_text(encoding="utf-8"))
+        self.assertEqual((meta["request"], meta["plan"]["sequence"]), (GOAL, 2))
+        self.assertEqual(json.loads(e.ok("intent", "show", "--json"))["records"][0]["text"],
+                         "please continue the remaining QA")
+        e.ok("mode", "standard", "--reason", "continuation")
+        code, _, err = e.T("add-task", "T1", "--title", "Task T1", "--instructions", "Edit hello.txt",
+                           "--accept", "hello.txt says hello world", "--accept", "nothing else changed")
+        self.assertEqual(code, 1)
+        self.assertIn("REUSE", err)
+        code, _, err = e.T("add-task", "T2", "--title", "Delete old uploads", "--instructions", "x", "--accept", "x")
+        self.assertEqual(code, 2)
+        self.assertIn("binding denial", err)
+        e.ok("add-task", "T3", "--title", "Visual QA", "--instructions", "x", "--accept", "screens checked")
+        p = json.loads(e.ok("plan"))
+        self.assertEqual(p["totals"]["sessions"], 2)
+        self.assertEqual([r["task"] for r in p["reuse"]], ["T1"])
+        self.assertEqual([r["task"] for r in p["denied"]], ["T2"])
+        self.assertEqual(p["sessions"][1]["authorized_by"], "please continue the remaining QA")
+        self.assertEqual(p["totals"]["invocations_used"], 4)
+
+    def test_unsettled_agents_block_a_continuation_and_the_plan_is_bounded(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        e.invoke("T1", "executor")
+        e.ok("close", "--as", "cancelled", "--reason", "user cancelled")
+        code, _, err = e.L("new", "--continues", e.ledger, "--user", "continue")
+        self.assertEqual(code, 2)
+        self.assertIn("may still be running", err)
+
+
+class Rc3Monitor(LedgerTestCase):
+    def test_status_shows_recorded_state_without_claiming_live_state(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        out = e.ok("status")
+        self.assertIn("RECORDED STATE", out)
+        self.assertIn("/tasks", out)
+        self.assertIn("%s executor a1: dispatched (recorded as running)" % inv, out)
+        e.ok("finish", inv, "--status", "timeout")
+        out = e.ok("status", "--watch", "2", "--count", "1")
+        self.assertIn("timeout, CANCELLATION UNCONFIRMED", out)
+        self.assertIn("unresolved", out)
+        self.assertNotIn("password", out.lower())
+
+
+class Rc3Instructions(unittest.TestCase):
+    def test_lifecycle_rules_are_where_each_role_reads_them(self):
+        concierge = " ".join(frontmatter(PLUGIN / "agents" / "concierge.md")[1].split())
+        for text in ("one state-changing ledger command per call", "`T confirm-stop", "never from elapsed time",
+                     "`T close --as suspended"):
+            self.assertIn(text, concierge, text)
+        lifecycle = (PLUGIN / "skills" / "task-ledger" / "references" / "lifecycle.md").read_text(encoding="utf-8")
+        for heading in ("## Invocation states", "## Resources", "## Judge reports the ledger refuses",
+                        "## Observer recovery", "## Closing a session", "## Work plans", "## Dependencies",
+                        "## Budget reserve", "## What is enforced"):
+            self.assertIn(heading, lifecycle)
+        qa = PLUGIN / "skills" / "specialized-workflows" / "references" / "qa" / "runtime-qa.md"
+        text = qa.read_text(encoding="utf-8")
+        for heading in ("## Isolation preflight", "## Environment checks", "## Result semantics",
+                        "## Large matrices"):
+            self.assertIn(heading, text)
+        judge = " ".join(frontmatter(PLUGIN / "agents" / "judge.md")[1].split())
+        self.assertIn("`STAGE2: none`", judge)
+        observer = " ".join(frontmatter(PLUGIN / "agents" / "observer.md")[1].split())
+        self.assertIn("`OBSERVER: CLEAR IF isolation-verified`", observer)
+        executor = " ".join(frontmatter(PLUGIN / "agents" / "executor.md")[1].split())
+        for text in ("`T workspace ID --attempt N`", "`T owns", "STATUS: PARTIAL"):
+            self.assertIn(text, executor, text)
+
+
+# ---------- 1.0.0-rc.4 Execution efficiency and compliance ----------
+
+BUILDER_REPORT = "CHANGED:\n- hello.txt (modified)\n\nCOMMANDS: none\n\nVERIFICATION: none\n"
+
+
+class Rc4Composite(LedgerTestCase):
+    """The steps that always follow each other run in one call, with the same checks and refusals."""
+
+    def setUp(self):
+        super().setUp()
+        self.env.start("standard")
+        self.env.task("T1", ("hello.txt says hello world", "nothing else changed"),
+                      "--check", "git status --porcelain")
+
+    def built(self):
+        e = self.env
+        out = e.ok("dispatch", "T1", "--role", "executor")
+        self.assertIn("pending -> dispatched", out)
+        inv = re.search(r"INVOCATION (inv-\d+)", out).group(1)
+        e.write("hello.txt", "hello world")
+        out = e.ok("finish", inv, "--status", "completed", "--tokens", "900", "--report", stdin=BUILDER_REPORT)
+        return inv, out
+
+    def test_dispatch_is_set_and_invoke(self):
+        e = self.env
+        inv, out = self.built()
+        t = e.show()
+        self.assertEqual((t["status"], t["attempts"]), ("dispatched", 1))
+        self.assertEqual(t["invocations"][0]["role"], "executor")
+        self.assertEqual(t["invocations"][0]["tokens"], 900)
+        self.assertEqual(len(t["builder_reports"]), 1, "the Builder's report is recorded in the same call")
+        self.assertIn("run from the project root", out, "the check lines follow the Builder's report")
+        code, _, err = e.T("dispatch", "T1", "--role", "executor")
+        self.assertEqual(code, 2, "the same refusal as invoke: one Executor per step")
+        self.assertIn("already had its Executor", err)
+        code, _, _ = e.T("dispatch", "T1", "--role", "judge")
+        self.assertNotEqual(code, 0, "the Judge is invoked, never dispatched")
+
+    def test_judge_report_with_done_marks_an_approved_task_done(self):
+        e = self.env
+        self.built()
+        ev = e.evidence()
+        inv = e.invoke("T1", "judge")
+        report = report_with("T1", e.show(), ["C1: PASS - ok", "C2: PASS - ok"], "APPROVED")
+        out = e.ok("finish", inv, "--status", "completed", "--report", "--done", "greeting fixed", stdin=report)
+        self.assertIn("Judge APPROVED", out)
+        t = e.show()
+        self.assertEqual((t["status"], t["result"]), ("done", "greeting fixed"))
+        self.assertIn("Judge APPROVED attempt 1 on evidence " + ev[:12], out)
+
+    def test_a_rejection_is_recorded_and_done_is_not_applied(self):
+        e = self.env
+        self.built()
+        e.evidence()
+        inv = e.invoke("T1", "judge")
+        report = report_with("T1", e.show(), ["C1: FAIL - says hello", "C2: PASS - ok"], "REJECTED")
+        out = e.ok("finish", inv, "--status", "completed", "--report", "--done", "x", stdin=report)
+        self.assertIn("--done not applied", out)
+        self.assertEqual(e.show()["status"], "dispatched")
+        self.assertEqual(e.show()["judge"][-1]["verdict"], "REJECTED")
+
+    def test_a_refused_judge_report_is_kept_and_the_run_settled(self):
+        e = self.env
+        self.built()
+        e.evidence()
+        inv = e.invoke("T1", "judge")
+        code, _, err = e.T("finish", inv, "--status", "completed", "--report",
+                           stdin=report_with("T1", e.show(), ["C1: PASS - ok"], "APPROVED"))
+        self.assertEqual(code, 1)
+        self.assertIn("no line for C2", err)
+        t = e.show()
+        self.assertEqual(t["invocations"][-1]["status"], "completed", "the end is recorded before the report")
+        self.assertEqual(t["judge_refused"][0]["id"], "R1")
+
+    def test_wrong_combinations_change_nothing(self):
+        e = self.env
+        out = e.ok("dispatch", "T1", "--role", "executor")
+        inv = re.search(r"INVOCATION (inv-\d+)", out).group(1)
+        for args, why in ((["--status", "failed", "--report"], "failed"),
+                          (["--status", "completed", "--done", "x"], "--done goes with --report"),
+                          (["--status", "completed", "--report", "--done", "x"], "Judge's report only")):
+            code, _, err = e.T("finish", inv, *args, stdin=BUILDER_REPORT)
+            self.assertNotEqual(code, 0, args)
+            self.assertIn(why, err)
+        self.assertEqual(e.show()["invocations"][0]["status"], "active", "nothing was finished")
+        code, _, err = e.T("finish", inv, "--status", "completed", "--report", stdin="  \n")
+        self.assertEqual(code, 1)
+        self.assertEqual(e.show()["invocations"][0]["status"], "active")
+
+    def test_a_stale_report_is_not_recorded(self):
+        e = self.env
+        inv, _ = self.built()
+        code, _, _ = e.T("finish", inv, "--status", "completed", "--report", stdin=BUILDER_REPORT)
+        self.assertEqual(code, 3)
+        self.assertEqual(len(e.show()["builder_reports"]), 1)
+
+    def test_observer_report_is_recorded_with_its_review_kind(self):
+        e = Env().start("standard")
+        self.addCleanup(e.close)
+        e.task("R1", ("hello.txt says hello world",), "--risky")
+        out = e.ok("dispatch", "R1", "--role", "planner")
+        plan = re.search(r"INVOCATION (inv-\d+)", out).group(1)
+        e.ok("finish", plan, "--status", "completed", "--report", stdin="PLAN: edit hello.txt\n")
+        inv = e.invoke("R1", "observer")
+        out = e.ok("finish", inv, "--status", "completed", "--report", stdin="Plan is safe.\nOBSERVER: CLEAR\n")
+        self.assertIn("SAFETY verdict CLEAR", out)
+        out = e.ok("dispatch", "R1", "--role", "executor")
+        self.assertNotIn("pending -> dispatched", out, "an already dispatched task only gets its next Builder")
+
+    def test_close_reports_tasks_budget_and_audit(self):
+        e = self.env
+        self.built()
+        e.evidence()
+        inv = e.invoke("T1", "judge")
+        e.ok("finish", inv, "--status", "completed", "--report", "--done", "ok",
+             stdin=report_with("T1", e.show(), ["C1: PASS - ok", "C2: PASS - ok"], "APPROVED"))
+        out = e.ok("close", "--reason", "done")
+        self.assertIn("COMPLETED", out)
+        self.assertIn("task T1 | done | attempts 1", out)
+        self.assertIn("2 of 16 invocations", out)
+        self.assertIn("AUDIT: CONSISTENT", out)
+
+    def test_gate_none_is_no_gate(self):
+        e = self.env
+        e.ok("add-task", "T2", "--title", "t", "--instructions", "i", "--accept", "a", "--gate", "none")
+        self.assertNotIn("gate", e.show("T2"))
+
+
+class Rc4Constraints(LedgerTestCase):
+    """The user's rules for how the work is done are reviewed: the Builder reports each, the Judge checks each, and
+    an attempt that broke one is never approved (live run V3: a read-back rule was broken and approved)."""
+
+    K = ("Use the Edit tool for every edit", "Read each file back after its edit")
+
+    def setUp(self):
+        super().setUp()
+        e = self.env.start("standard")
+        e.task("T1", ("hello.txt says hello world", "nothing else changed"),
+               "--constraints", self.K[0], "--constraints", self.K[1])
+
+    def build(self, report):
+        e = self.env
+        out = e.ok("dispatch", "T1", "--role", "executor")
+        inv = re.search(r"INVOCATION (inv-\d+)", out).group(1)
+        e.write("hello.txt", "hello world")
+        return e.T("finish", inv, "--status", "completed", "--report", stdin=report)
+
+    def test_each_constraint_is_numbered_in_the_brief_and_the_package(self):
+        e = self.env
+        self.assertEqual(e.show()["constraints"], "\n".join(self.K))
+        brief = e.ok("brief", "T1")
+        self.assertIn("- K1: " + self.K[0], brief)
+        self.assertIn("- K2: " + self.K[1], brief)
+        self.assertIn("`K#: followed - [how]`", brief)
+        self.build(BUILDER_REPORT + "K1: followed - Edit tool\nK2: followed - read back\n")
+        package = Path(re.search(r"(\S+evidence-1\.md)", e.ok("evidence", "T1")).group(1))
+        text = package.read_text(encoding="utf-8")
+        self.assertIn("## Constraints", text)
+        self.assertIn("- K2: " + self.K[1], text)
+
+    def test_the_judge_gives_every_constraint_a_line(self):
+        e = self.env
+        self.build(BUILDER_REPORT + "K1: followed - Edit tool\nK2: followed - read back\n")
+        e.evidence()
+        code, _, err = judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok", "K1: PASS - one Edit per file"], "APPROVED")
+        self.assertEqual(code, 1)
+        self.assertIn("no line for K2", err)
+        inv = e.invoke("T1", "judge")  # the one fresh review on the same evidence
+        e.ok("finish", inv, "--status", "completed")
+        code, _, err = e.T("record-judge", "T1", stdin=report_with("T1", e.show(), [
+            "C1: PASS - ok", "C2: PASS - ok", "K1: PASS - one Edit per file",
+            "K2: PASS - the step log in the attempt folder shows a read after each edit"], "APPROVED"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(e.show()["judge"][-1]["constraints"], {"K1": "PASS", "K2": "PASS"})
+        e.ok("set", "T1", "done")
+
+    def test_a_failed_constraint_rejects(self):
+        e = self.env
+        self.build(BUILDER_REPORT + "K1: followed\nK2: followed\n")
+        e.evidence()
+        code, _, err = judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok", "K1: FAIL - a shell edit", "K2: PASS - ok"],
+                              "APPROVED")
+        self.assertEqual(code, 1)
+        self.assertIn("failed constraint", err)
+        inv = e.invoke("T1", "judge")
+        e.ok("finish", inv, "--status", "completed")
+        code, _, err = e.T("record-judge", "T1", stdin=report_with("T1", e.show(), [
+            "C1: PASS - ok", "C2: PASS - ok", "K1: FAIL - a shell edit", "K2: PASS - ok",
+            "FINDING: F1 | K1 | process-violation | medium | blocking | hello.txt | written by sed | fix: use Edit"],
+            "REJECTED"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(e.show()["judge"][-1]["failing"], ["K1"])
+        self.assertEqual(e.T("set", "T1", "done")[0], 1)
+
+    def test_a_reported_deviation_stops_the_attempt_before_review(self):
+        e = self.env
+        code, out, err = self.build(BUILDER_REPORT + "K1: followed - Edit tool\n"
+                                    "K2: deviated - read all files back in one batch at the end\n")
+        self.assertEqual(code, 0, err)
+        self.assertIn("CONSTRAINT NOT KEPT", out)
+        self.assertNotIn("run from the project root", out, "no checks for an attempt that cannot pass")
+        code, _, err = e.T("evidence", "T1")
+        self.assertEqual(code, 2)
+        self.assertIn("K2", err)
+        self.assertEqual(e.T("set", "T1", "done")[0], 2)
+        e.ok("set", "T1", "failed", "--result", "K2 not kept")
+        e.ok("set", "T1", "pending", "--hypothesis", "read each file back right after its edit",
+             "--expect", "K2 followed")
+        self.build(BUILDER_REPORT + "K1: followed\nK2: followed - after each edit\n")
+        e.evidence()  # the new attempt is reviewed normally
+
+    def test_the_user_can_change_a_constraint_in_their_own_words(self):
+        e = self.env
+        self.build(BUILDER_REPORT + "K1: followed\nK2: deviated - batch read-back\n")
+        e.ok("set", "T1", "failed", "--result", "K2 not kept")
+        e.ok("intent", "add", "--source", "user", "--kind", "change", "--task", "T1", "--text",
+             "Reading them back at the end is fine.")
+        accept = ["--accept", "hello.txt says hello world", "--accept", "nothing else changed"]
+        code, _, err = e.T("revise", "T1", "--intent", "U1", *accept)
+        self.assertEqual(code, 1, "unchanged criteria and constraints are no revision")
+        e.ok("revise", "T1", "--intent", "U1", *accept, "--constraints", self.K[0])
+        t = e.show()
+        self.assertEqual((t["constraints"], t["status"], t["revision"]), (self.K[0], "pending", 2))
+        self.assertEqual(t["revisions"][-1]["constraints"], "\n".join(self.K))
+
+    def test_light_mode_takes_no_constraint(self):
+        # rc.4 final: the Builder's own "followed" is no verification, and light mode has no Judge
+        e = Env().start("light")
+        self.addCleanup(e.close)
+        code, _, err = e.T("add-task", "T1", "--title", "t", "--instructions", "Edit hello.txt", "--accept",
+                           "hello world", "--file", "hello.txt", "--check", "python -c \"print(1)\"",
+                           "--constraints", "Use the Edit tool")
+        self.assertNotEqual(code, 0)
+        self.assertIn("has constraints", err)
+
+    def test_tasks_without_constraints_are_unchanged(self):
+        e = Env().start("standard")
+        self.addCleanup(e.close)
+        e.task("T1")
+        built(e)
+        code, _, err = judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok"], "APPROVED")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("constraints", e.show()["judge"][-1])
+
+
+class Rc4Brief(LedgerTestCase):
+    def test_the_brief_states_the_builders_turn_limit(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        turns = int(re.search(r"(?m)^maxTurns:\s*(\d+)", (PLUGIN / "agents" / "executor.md")
+                              .read_text(encoding="utf-8")).group(1))
+        brief = e.ok("brief", "T1")
+        self.assertIn("the Builder's turn limit %d" % turns, brief)
+        self.assertIn("STATUS: PARTIAL", brief)
+
+
+# ---------- 1.0.0-rc.4 final corrections: mandatory verification and stop evidence (docs/decisions/0020) ----------
+
+V3_RULES = ("Edit each file separately with the Edit tool", "Read each file back after each edit")
+
+
+class Rc4MandatoryVerification(LedgerTestCase):
+    """Every criterion and constraint is mandatory: only PASS approves. Live run V3: a Builder batched the read-backs
+    the user asked for after each edit, said so in its report, and the Judge approved."""
+
+    def setUp(self):
+        super().setUp()
+        e = self.env.start("standard")
+        e.task("T1", ("hello.txt says hello world", "nothing else changed"),
+               "--constraints", V3_RULES[0], "--constraints", V3_RULES[1])
+
+    def built(self, report):
+        e = self.env
+        out = e.ok("dispatch", "T1", "--role", "executor")
+        inv = re.search(r"INVOCATION (inv-\d+)", out).group(1)
+        e.write("hello.txt", "hello world")
+        out = e.ok("finish", inv, "--status", "completed", "--report", stdin=report)
+        e.evidence()
+        return out
+
+    def test_v3_replay_an_unverified_read_back_rule_is_never_approved(self):
+        e = self.env
+        # the V3 report: no K lines, the batching only told in prose
+        out = self.built(BUILDER_REPORT + "OBSERVATIONS:\n- read-backs were batched at the end to save turns\n")
+        self.assertIn("no `K#: followed|deviated` line for K1, K2", out)
+        lines = ["C1: PASS - hello.txt reads hello world", "C2: PASS - only hello.txt changed",
+                 "K1: PASS - one Edit per file in the diff",
+                 "K2: NOT CHECKED - the files cannot show when each was read"]
+        code, _, err = judged(e, "T1", lines, "APPROVED")  # what the V3 Judge did
+        self.assertEqual(code, 1)
+        self.assertIn("K2 NOT CHECKED", err)
+        self.assertEqual(e.T("set", "T1", "done")[0], 1, "no completion on an unverified constraint")
+        inv = e.invoke("T1", "judge")  # the one fresh review on the same evidence
+        e.ok("finish", inv, "--status", "completed")
+        code, out, err = e.T("record-judge", "T1", stdin=report_with("T1", e.show(), lines, "REJECTED"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("UNVERIFIED: K2", out)
+        rec = e.show()["judge"][-1]
+        self.assertEqual((rec["verdict"], rec["failing"], rec["unverified"]), ("REJECTED", [], ["K2"]))
+        self.assertNotEqual(e.T("set", "T1", "done")[0], 0)
+        # an honest result: the work and its evidence are kept, the task is not done
+        e.ok("set", "T1", "blocked", "--result", "hello.txt written; K2 (read back after each edit) unverified")
+        t = e.show()
+        self.assertEqual(t["status"], "blocked")
+        self.assertEqual((e.project / "hello.txt").read_text(encoding="utf-8"), "hello world")
+        self.assertTrue(Path(t["evidence_records"][-1]["path"]).is_file())
+        self.assertTrue(t["builder_reports"])
+
+    def test_v3_replay_a_reported_batching_never_reaches_the_judge(self):
+        e = self.env
+        out = e.ok("dispatch", "T1", "--role", "executor")
+        inv = re.search(r"INVOCATION (inv-\d+)", out).group(1)
+        e.write("hello.txt", "hello world")
+        out = e.ok("finish", inv, "--status", "completed", "--report", stdin=BUILDER_REPORT +
+                   "K1: followed - Edit tool\nK2: deviated - read all files back in one batch at the end\n")
+        self.assertIn("CONSTRAINT NOT KEPT", out)
+        self.assertEqual(e.T("evidence", "T1")[0], 2)
+        self.assertEqual(e.T("invoke", "T1", "--role", "judge")[0] != 0, True)
+        self.assertEqual(e.T("set", "T1", "done")[0], 2)
+
+    def test_an_unverified_criterion_never_approves_and_optional_findings_stay_optional(self):
+        e = self.env
+        self.built(BUILDER_REPORT + "K1: followed\nK2: followed - read after each edit\n")
+        ks = ["K1: PASS - ok", "K2: PASS - the attempt's step log shows a read after each edit"]
+        code, _, err = judged(e, "T1", ["C1: PASS - ok", "C2: NOT CHECKED - git status not run"] + ks, "APPROVED")
+        self.assertEqual((code, "C2 NOT CHECKED" in err), (1, True))
+        code, _, err = judged(e, "T1", ["C1: PASS - ok", "C2: UNVERIFIED - no check"] + ks, "APPROVED",
+                              invoke=False)
+        self.assertEqual((code, "no line for C2" in err), (1, True), "an unknown result word is no result")
+        inv = e.invoke("T1", "judge")
+        e.ok("finish", inv, "--status", "completed")
+        code, _, err = e.T("record-judge", "T1", stdin=report_with("T1", e.show(), [
+            "C1: PASS - ok", "C2: PASS - git status shows only hello.txt"] + ks + [
+            "FINDING: F1 | - | cosmetic-preference | low | non-blocking | hello.txt | a trailing newline would be "
+            "tidier"], "APPROVED"))
+        self.assertEqual(code, 0, err)
+        e.ok("set", "T1", "done", "--result", "hello world")
+
+    def test_an_approval_without_every_pass_does_not_complete_the_task(self):
+        e = self.env
+        self.built(BUILDER_REPORT + "K1: followed\nK2: followed\n")
+        self.assertEqual(judged(e, "T1", ["C1: PASS - ok", "C2: PASS - ok", "K1: PASS - ok", "K2: PASS - ok"],
+                                "APPROVED")[0], 0)
+        ledger = Path(e.ledger)  # an APPROVED recorded before the rule (rc.3): a NOT CHECKED criterion, no K lines
+        rows = [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines() if x.strip()]
+        rows[0]["judge"][-1]["criteria"]["C2"] = "NOT CHECKED"
+        rows[0]["judge"][-1].pop("constraints")
+        ledger.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        code, _, err = e.T("set", "T1", "done")
+        self.assertNotEqual(code, 0)
+        self.assertIn("C2, K1, K2 without PASS", err)
+
+    def test_no_mode_completes_a_constrained_task_without_the_judge(self):
+        e = Env().start("fast")
+        self.addCleanup(e.close)
+        e.task("T1", ("answer the question",), "--constraints", "Do not open any file under secrets/")
+        e.ok("set", "T1", "dispatched")
+        code, _, err = e.T("set", "T1", "done", "--result", "answered")
+        self.assertNotEqual(code, 0, "even a change-free fast task needs the Judge's PASS on its constraints")
+        self.assertIn("only the Judge's PASS", err)
+
+
+class Rc4StopEvidence(LedgerTestCase):
+    """Quoted stop evidence is classified (never proof that a process ended): native completion, stop requested,
+    confirmed cancellation, an ambiguous TaskStop response and an unconfirmed end stay apart."""
+
+    def setUp(self):
+        super().setUp()
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+
+    def inv(self, n=0):
+        return self.env.show()["invocations"][n]
+
+    def test_a_bare_not_running_or_a_turn_limit_is_no_confirmed_cancellation(self):
+        e = self.env
+        old = e.invoke("T1", "executor")
+        out = e.ok("cancel", old, "--stopped", "yes", "--evidence", "Task a1b2 is not running")
+        self.assertIn("AMBIGUOUS", out)
+        rec = self.inv()
+        self.assertEqual((rec["status"], rec["stop"], rec["stop_kind"]), ("cancelled", "requested", "ambiguous"))
+        self.assertNotIn("stop_evidence", rec)
+        self.assertIn("AMBIGUOUS TaskStop response", e.ok("status"))
+        self.assertEqual(e.T("evidence", "T1")[0], 1, "unsettled: conflicting work stays blocked")
+        for text, why in (("Agent stopped at its 20-turn limit (partial result)", "does not show how the run ended"),
+                          ("waited 10 minutes, it should be done", "does not show the run ended"),
+                          ("/tasks: status running", "still going")):
+            code, _, err = e.T("confirm-stop", old, "--evidence", text)
+            self.assertEqual(code, 1, text)
+            self.assertIn(why, err)
+        self.assertEqual(self.inv()["stop"], "requested")
+        out = e.ok("confirm-stop", old, "--evidence", "/tasks shows it as stopped")
+        rec = self.inv()
+        self.assertEqual((rec["stop"], rec["stop_kind"]), ("confirmed", "confirmed-cancellation"))
+
+    def test_v3_replay_taskstop_on_a_completed_agent_is_a_native_completion(self):
+        e = self.env
+        inv = e.invoke("T1", "executor")
+        e.ok("finish", inv, "--status", "max_turns", "--confirmed", "TaskStop: Task ac1b28cc5806d2e40 is not running "
+             "(status: completed); completion notification said stopped at 20-turn limit (partial result)")
+        rec = self.inv()
+        self.assertEqual((rec["stop"], rec["stop_kind"]), ("confirmed", "native-completion"))
+        self.assertEqual(json.loads(e.ok("budget"))["hard_limits_enforced_by_the_ledger"]["not_confirmed_stopped"], [])
+        e.ok("set", "T1", "failed", "--result", "turn limit")
+        e.ok("set", "T1", "pending", "--hypothesis", "fewer files per task", "--expect", "finishes in its turns")
+        e.ok("set", "T1", "dispatched")
+        second = e.invoke("T1", "executor")
+        out = e.ok("cancel", second, "--stopped", "yes", "--evidence", "Task x is not running (status: completed)")
+        self.assertIn("native completion, not as a cancellation", out)
+        self.assertEqual(self.inv(1)["stop_kind"], "native-completion")
+        code, out, _ = e.T("finish", second, "--status", "completed")
+        self.assertEqual(code, 3, "its result still comes after the cancellation: STALE")
+        self.assertNotIn("confirmation was wrong", out, "a native end reported afterwards contradicts nothing")
+
+    def test_rc3_replay_a_turn_limit_notification_alone_never_unlocks_a_retry(self):
+        # the original rc.3 lifecycle failure: a Builder at its turn limit was treated as stopped and a retry started
+        e = self.env
+        inv = e.invoke("T1", "executor")
+        notice = 'Agent "Builder T1" stopped at its 20-turn limit (partial result)'
+        out = e.ok("finish", inv, "--status", "max_turns", "--confirmed", notice)
+        self.assertIn("AMBIGUOUS", out)
+        self.assertIn("UNCONFIRMED END", out)
+        rec = self.inv()
+        self.assertEqual((rec["status"], rec["stop"], rec["stop_kind"]), ("max_turns", "unconfirmed", "ambiguous"))
+        self.assertNotIn("stop_evidence", rec)
+        e.ok("set", "T1", "failed", "--result", "turn limit")
+        e.ok("set", "T1", "pending", "--hypothesis", "fewer files per task", "--expect", "finishes in its turns")
+        code, _, err = e.T("set", "T1", "dispatched")
+        self.assertEqual(code, 2, "no retry while the turn-limited run may still be running")
+        self.assertIn("may still be running", err)
+        for text in (notice, "completion notification: output marked partial", "output marked partial",
+                     "the agent reached max_turns", 'Agent "Builder T1" finished'):
+            code, _, err = e.T("confirm-stop", inv, "--evidence", text)
+            self.assertEqual(code, 1, text)
+        self.assertEqual(e.T("set", "T1", "dispatched")[0], 2)
+        e.ok("confirm-stop", inv, "--evidence", "/tasks: Builder T1 status completed")  # a separate terminal state
+        self.assertEqual(self.inv()["stop_kind"], "native-completion")
+        e.ok("set", "T1", "dispatched")
+
+    def test_insufficient_or_contradictory_evidence_is_refused_and_changes_nothing(self):
+        e = self.env
+        inv = e.invoke("T1", "executor")
+        before = Path(e.ledger).read_text(encoding="utf-8")
+        for args in (("finish", inv, "--status", "max_turns", "--confirmed", "x"),
+                     ("finish", inv, "--status", "timeout", "--confirmed", "the agent is still running"),
+                     ("cancel", inv, "--stopped", "yes", "--evidence", "probably stopped by now")):
+            code, _, err = e.T(*args)
+            self.assertEqual(code, 1, args)
+            self.assertIn("Nothing was recorded", err)
+        self.assertEqual(Path(e.ledger).read_text(encoding="utf-8"), before)
+
+    def test_requested_unconfirmed_and_ambiguous_ends_stay_unsettled(self):
+        e = self.env
+        e.ok("mode", "strict", "--reason", "more agents for the test")
+        a = e.invoke("T1", "executor")
+        e.ok("cancel", a, "--stopped", "no")
+        e.ok("add-task", "T2", "--title", "b", "--instructions", "b", "--accept", "b", "--file", "b.txt")
+        e.ok("add-task", "T3", "--title", "c", "--instructions", "c", "--accept", "c", "--file", "c.txt")
+        e.ok("set", "T2", "dispatched")
+        e.ok("set", "T3", "dispatched")
+        b = e.invoke("T2", "executor")
+        e.ok("finish", b, "--status", "timeout")
+        unsettled = json.loads(e.ok("budget"))["hard_limits_enforced_by_the_ledger"]["not_confirmed_stopped"]
+        self.assertEqual(sorted(unsettled), sorted([a, b]))
+        self.assertEqual([(i["stop"], i["stop_kind"]) for i in e.show("T1")["invocations"] + e.show("T2")[
+            "invocations"]], [("requested", "stop-requested"), ("unconfirmed", "unconfirmed")])
+        e.ok("confirm-stop", a, "--evidence", "/tasks shows it as stopped")  # frees a slot
+        c = e.invoke("T3", "executor")
+        out = e.ok("finish", c, "--status", "unknown", "--confirmed", "TaskStop said: not running")
+        self.assertIn("AMBIGUOUS", out)
+        rec = e.show("T3")["invocations"][0]
+        self.assertEqual((rec["stop"], rec["stop_kind"]), ("unconfirmed", "ambiguous"))
+        unsettled = json.loads(e.ok("budget"))["hard_limits_enforced_by_the_ledger"]["not_confirmed_stopped"]
+        self.assertEqual(sorted(unsettled), sorted([b, c]))
+
+
+class Rc4CancelledClose(LedgerTestCase):
+    """Live run R2: the user withdrew a task after its Builder had already finished; `set T1 cancelled` was illegal and
+    the session closed as cancelled with T1 left "dispatched" for good, and the close said agents may still run."""
+
+    def budget(self):
+        return json.loads((Path(self.env.ledger).parent / "budget.json").read_text(encoding="utf-8"))
+
+    def test_r2_replay_a_finished_builder_withdrawn_by_the_user(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.ok("finish", inv, "--status", "completed")
+        code, _, err = e.T("set", "T1", "cancelled", "--result", "the user changed their mind")
+        self.assertEqual(code, 1)
+        self.assertIn("set T1 stopped --result", err, "the refusal names the legal way")
+        out = e.ok("close", "--as", "cancelled", "--reason", "the user changed their mind")
+        self.assertIn("T1: dispatched -> stopped", out)
+        self.assertNotIn("Agents that may still run", out, "nothing runs: the Builder reported completed")
+        t = e.show("T1")
+        self.assertEqual(t["status"], "stopped")
+        self.assertIn("not reviewed or done", t["stop_reason"])
+        self.assertEqual([(i["status"], i["stop_kind"]) for i in t["invocations"]],
+                         [("completed", "native-completion")], "the invocation keeps its own record")
+        closed = self.budget()["closed"]
+        self.assertEqual((closed["outcome"], closed["tasks"], closed["stopped_at_close"]),
+                         ("cancelled", {"T1": "dispatched"}, ["T1"]), "the close record keeps the state at close")
+        self.assertTrue(closed["unresolved"])
+        self.assertEqual(json.loads(e.ok("summary"))["outcome"], "cancelled")
+
+    def test_an_unconfirmed_stop_stays_unsettled_and_named(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        inv = e.invoke("T1", "executor")
+        e.ok("cancel", inv, "--stopped", "no")
+        out = e.ok("close", "--as", "cancelled", "--reason", "the user cancelled")
+        self.assertIn("Agents that may still run (%s)" % inv, out)
+        t = e.show("T1")
+        self.assertEqual(t["status"], "stopped")
+        self.assertIn("not confirmed stopped: %s" % inv, t["stop_reason"])
+        self.assertEqual((t["invocations"][0]["status"], t["invocations"][0]["stop"]), ("cancelled", "requested"))
+        self.assertEqual(json.loads(e.ok("budget"))["hard_limits_enforced_by_the_ledger"]["not_confirmed_stopped"],
+                         [inv], "no stop is inferred from the close")
+
+    def test_suspending_changes_no_task(self):
+        e = self.env.start("standard")
+        e.task("T1")
+        e.ok("set", "T1", "dispatched")
+        e.invoke("T1", "executor")
+        e.ok("close", "--as", "suspended", "--reason", "user stops for today")
+        self.assertEqual(e.show("T1")["status"], "dispatched")
+        self.assertNotIn("stopped_at_close", self.budget()["suspended"])
 
 
 if __name__ == "__main__":

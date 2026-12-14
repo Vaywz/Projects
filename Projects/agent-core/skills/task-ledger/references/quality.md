@@ -2,15 +2,14 @@
 
 How the pipeline keeps the user's actual intent, verifies before the Judge, reviews in two stages and
 stops arguing with itself. `T` is the ledger command (task-ledger, "Commands"). Read the section your
-role needs; the Concierge reads it before planning its first changing task. Which controls the ledger
+role needs, when it needs it (the Concierge prompt and dispatch.md say when). Which controls the ledger
 enforces and which stay instructions: `docs/decisions/0013` in the plugin.
 
 ## Contents
 - User intent
 - Requirement revisions
 - Intake: what kind of message is this
-- Verification profiles (adaptive TDD)
-- The Builder's verification loop and record
+- Verification profiles (adaptive TDD): in verification.md
 - Structured findings
 - Two-stage review
 - Review Arbitration
@@ -50,16 +49,17 @@ A task's criteria are fixed for an attempt. When the user materially changes a r
 
 1. Record their words: `T intent add --source user --kind change --stdin`.
 2. For each affected task that is not finished:
-   `T revise ID --intent U# --accept "[criterion]" [--accept ...] [--instructions "..."] [--reason "..."]`.
-   The previous revision is kept; an attempt in flight is superseded (it does not count against the
+   `T revise ID --intent U# --accept "[criterion]" [--accept ...] [--instructions "..."] [--reason "..."]`;
+   `--constraints` (repeat) replaces the task's constraints, `--constraints none` removes them. The
+   previous revision is kept; an attempt in flight is superseded (it does not count against the
    task's attempts; its invocations still count against the session); late results from it are
    STALE; a payload, review or go of the old revision is void. The command names active agents to
    stop (TaskStop, then `T cancel`) and dependents to check.
 3. Done work the change does not affect is reused. Done work it does affect gets a follow-up task:
    `T add-task ID ... --revises DONE_ID --intent U#`, within the session's task cap.
 
-`revise` refuses unchanged criteria (that is a clarification: link it with `--task`, nothing
-restarts), a terminal task, words that are not a recorded user correction, change or decision, the
+`revise` refuses unchanged criteria and constraints (that is a clarification: link it with `--task`,
+nothing restarts), a terminal task, words that are not a recorded user correction, change or decision, the
 same record twice, and a fourth revision. Never rewrite criteria to make work pass; a material scope
 reduction needs the user's words like any other change.
 
@@ -77,78 +77,8 @@ reduction needs the user's words like any other change.
 
 ## Verification profiles (adaptive TDD)
 
-Choose per task with `add-task --verify`; default `targeted` with a check, otherwise `none`. Choose the
-lightest profile that gives real evidence: TDD is for behaviour that can be wrong in a way a test shows,
-never a ritual.
-
-| Profile | When | Builder does |
-|---|---|---|
-| `none` | read-only questions, typos, documentation, simple styling, disposable helpers, trivial non-functional changes | no test work |
-| `targeted` | small changes with an existing focused check | runs that check after the change |
-| `tdd` | new behaviour, business logic, API endpoints, authentication and authorization, payments, data transformations, calculations, state transitions, important bug fixes | requirements-first tests (below) |
-| `strict` | critical behaviour needing stronger evidence | `tdd` plus the broader suite the check names |
-
-`tdd` and `strict` need `--verify-reason` (the user's words, or the project rule that has tests run
-here) and a registered `--check` (the targeted test command the Concierge re-runs for the Judge), and a
-mode above fast. Running the project's tests needs that authority: never choose them where the
-project's instructions forbid running tests, where tests need dependencies that are not installed, or
-where nothing authorizes them; that is `targeted` with what exists, or `none` with NOT RUN reported.
-Disposable helpers, documentation and trivial non-functional changes never need TDD; a disposable
-script still follows every safety rule, and one that can touch an external system is a risky task.
-
-## The Builder's verification loop and record
-
-Inside its one invocation the Builder runs a bounded cycle: implement, verify, find the concrete
-failure, correct, verify again. Corrective cycles per attempt: fast 0, standard 2, strict 3
-(`max_verify_cycles`, at most 3; `T brief ID` prints it). They never add an attempt or invocation and
-end earlier on a repeated failure, no measurable progress, a refused operation, missing information,
-work beyond the task's scope, or a needed approval. The Judge is not used to find routine failures
-the Builder's own checks can find.
-
-The limit is the Builder's instruction, not a live interruption: nothing stops a running Builder when
-it reaches it, and the only live stop is its `maxTurns`. The ledger checks it afterwards, from the
-record, when `T evidence` reads it: a record with more `CYCLE:` lines than the budget is shown as
-OVER BUDGET to the Judge and in `T summary`. A Builder that leaves its cycles out of the record is not
-caught by this check; the Judge sees its runs and the registered checks either way.
-
-For `tdd` and `strict`, requirements first:
-
-1. Read the user's statements (`T brief ID`) and the criteria.
-2. Define the test cases and what each verifies, before implementing. A behaviour test checks the
-   missing or incorrect behaviour the task is about; a regression test (marked `regression`) checks
-   that existing behaviour or compatibility still holds.
-3. Run them against the existing code. A meaningful RED is a behaviour test that fails because the
-   behaviour is missing or wrong, with the failure recorded (the assertion, the wrong value). An
-   environment, import or dependency error is not RED. Not every test has to fail: a regression test
-   is expected to pass, and a behaviour test that already passes means existing behaviour, a weak
-   test or a wrong assumption: investigate and say which; never force a failure.
-4. Implement, run the tests again, correct within the budget, refactor only where useful and in scope.
-5. Never change a test to make a wrong implementation pass; a justified test change is recorded.
-
-Every profile other than `none` writes `[session]/artifacts/[ID]/verification-[attempt].md`:
-
-```
-PROFILE: tdd
-TEST: V1 | C1 | tests/test_cart.py::test_discount_over_100 | 10% off totals over 100, none at 100
-TEST: V2 | C2 | tests/test_cart.py::test_totals_unchanged | totals without a discount stay as they are | regression
-RUN: V1 | before | fail | exit=1 | AssertionError: 0 != 10
-RUN: V2 | before | pass | exit=0 | 1 passed
-RUN: V1 | after | pass | exit=0 | 1 passed
-RUN: V2 | after | pass | exit=0 | 1 passed
-CYCLE: 1 | V1 failed at exactly 100 | changed >= to >
-TEST-CHANGE: V1 | the fixture's currency was wrong; the assertion is unchanged
-LIMITATION: the payment sandbox was not reachable; C3 is NOT VERIFIED
-STATUS: READY
-```
-
-`STATUS:` is `READY` (applicable checks pass), `INCOMPLETE` (budget used, work remains) or `BLOCKED`
-(missing information, refusal, approval). Results are `pass`, `fail`, `error` or `not-run`; never
-write a run that did not happen. `T evidence ID` checks the record's order and completeness and lists
-it in the package as Builder-produced evidence, apart from the registered checks the Concierge ran
-independently. The test-first sequence is `complete` when at least one behaviour test failed before
-the change with its failure recorded, and every test passes after it; a test that passed or errored
-before is a note, not a gap. It is reported as done only when the ledger shows it `complete`
-(`T summary`, "verification").
+In [verification.md](verification.md) since 1.0.0-rc.4, with the Builder's verification loop and
+record: which profile a task gets, the requirements-first test cycle, its budget and the record's format.
 
 ## Structured findings
 
@@ -159,7 +89,7 @@ FINDING: F1 | C2 | functional-defect | high | blocking | src/cart.py:42 | discou
 FINDING: F2 | - | optional-improvement | low | non-blocking | src/cart.py | the helper name could be clearer
 ```
 
-Fields: local id; the criterion (`C2`), process check (`P-scope`) or `-`; category; severity
+Fields: local id; the criterion (`C2`), constraint (`K1`), process check (`P-scope`) or `-`; category; severity
 (`critical`, `high`, `medium`, `low`); `blocking` or `non-blocking`; source; objective evidence;
 `fix:` (required when blocking). Categories: `requirement-violation`, `functional-defect`,
 `security-defect`, `critical-evidence-missing`, `process-violation`, `regression`, `scope-expansion`,
@@ -175,8 +105,8 @@ Stage 1 is the clean-room review of the package: the user's statements, the revi
 implementation, independently collected evidence, the Builder-produced verification record (test
 adequacy) and the process. Stage 2 happens in the same invocation, only for a specific concern
 (fabricated evidence, unexpected changes, missing verification, a process violation), and only after
-every criterion was assessed: the Judge may read the Builder's recorded report listed under "Stage 2
-material" and names each file with `STAGE2: [path] - [the concern]`. The ledger records what was read
+every criterion was assessed: the Judge may read the Builder's recorded report (`T record-builder ID`,
+which `T finish ... --report` runs) listed under "Stage 2 material" and names each file with `STAGE2: [path] - [the concern]`. The ledger records what was read
 and whether it was the material offered. There is no unrestricted access to the Builder's
 conversation, and no second Judge invocation for stage 2.
 

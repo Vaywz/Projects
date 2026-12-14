@@ -19,6 +19,10 @@ Writing or fixing tests, reproducing a bug, or verifying behaviour.
   proposal to the user, not part of this task.
 - Browser tests run only when the user asked or the approved task needs them, with the project's
   existing configuration. Never install browsers or test runners.
+- Live tests that run the application (forms, logins, uploads, mail, queues, large scenario
+  matrices): `../qa/runtime-qa.md` first: verified isolation for anything that changes state or sends,
+  pre-authorized environment checks, the result semantics (runtime, source, blocked, not run) and the
+  matrix check.
 
 ## Tools
 Read, Grep, Edit; the project's declared test command, limited to the affected tests.
@@ -32,7 +36,7 @@ Read, Grep, Edit; the project's declared test command, limited to the affected t
 5. Run only the affected tests; the full suite only when the task's criteria ask for it.
 6. For a task with the `tdd` or `strict` verification profile, write the tests first from the user's
    statements and the criteria, run them before the change and record the result (task-ledger
-   `references/quality.md`). At least one behaviour test must fail for the reason the task exists (a
+   `references/verification.md`). At least one behaviour test must fail for the reason the task exists (a
    meaningful RED, not an import or environment error); regression tests may pass, and a behaviour
    test that already passes is investigated, never forced to fail.
 
