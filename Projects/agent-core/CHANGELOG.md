@@ -1,5 +1,271 @@
 # Changelog
 
+## 1.0.0-rc.4
+
+Execution efficiency and constraint compliance. Everything in 1.0.0-rc.3 is kept: the five agents and their tools,
+nine skills, fourteen playbooks and eleven stack notes; the four modes and their limits; every gate, approval and
+security rule; the Blind Judge, Review Arbitration and the Observer's reviews; the lifecycle, ownership and
+isolation rules of rc.3. Every single ledger command stays. No agent, provider, hook, server, permission or mode
+was added, and no limit changed. Design: `docs/decisions/0020`.
+
+1.0.0-rc.3 was never published on its own. This release carries its changes too (section 1.0.0-rc.3 below).
+
+Source: the rc.3 live validation on disposable synthetic projects (`docs/live-validation-rc4.md`, "The rc.3
+results this follows"). V1, V3 and V5 passed. V2 and V4 were inconclusive because the operator did not send the
+stop or suspend message. In V3 a Builder broke the user's "read it back after each edit", reported it, and the
+Judge approved. The two checker FAILs (V1, V5) were false positives.
+
+Fixed (enforced by the ledger):
+- **HIGH - a user's process constraint was not reviewed.** Each `--constraints` is one numbered constraint (K1,
+  K2 ...), listed in the brief and the review package. The Builder reports `K#: followed|deviated`. A reported
+  deviation fails the attempt before review: `evidence` and `done` are refused (exit 2) with the way on.
+  `record-judge` requires one `K#: PASS|FAIL|NOT CHECKED` line per constraint; a FAIL rejects and needs a
+  blocking finding that names it, and APPROVED with a FAIL is refused. `revise --constraints` lets the user change
+  them. Tasks without constraints are unchanged.
+- **HIGH - an unverified mandatory requirement could be approved.** Every acceptance criterion and constraint is
+  mandatory. `record-judge` refuses APPROVED while any C or K line is NOT CHECKED, BLOCKED, FAIL or missing; an
+  unknown result word (`UNVERIFIED`) is no line. A REJECTED on unverified lines alone is valid and prints
+  `UNVERIFIED: ...`; the lines are recorded (`unverified`), count as arbitration items and in the repeated-findings
+  fingerprint. `done` refuses an approval recorded without every line PASS (one recorded before this rule
+  included). No mode completes a task with constraints without the Judge: light mode refuses them, and fast mode's
+  change-free path needs the Judge too. The work, evidence and reports are kept; `blocked` or `stopped` with what
+  was done and what is unverified is the honest result. Non-blocking findings stay optional.
+- **HIGH - any text was accepted as stop evidence.** The quote given to `cancel --stopped yes --evidence`,
+  `finish --confirmed` and `confirm-stop` is classified and the kind recorded (`stop_kind`): `native-completion`
+  ("status: completed" from TaskStop or /tasks), `confirmed-cancellation` (a shown stop, kill or cancellation),
+  `stop-requested` (`--stopped no`), `ambiguous` (only a bare "not running", a turn limit or the completion
+  notification, even for a `max_turns` end: the rc.3 lifecycle failure) and `unconfirmed` (an unclear end
+  without evidence).
+  Only the first two settle a run. A quote that says the run is still going, or shows no end (time, a guess), is
+  refused with nothing recorded; `confirm-stop` refuses an ambiguous one. A late report after a native completion
+  no longer reads as a wrong confirmation. The text is classified, not trusted: it does not prove a process ended.
+- **MEDIUM - ten ledger calls per reviewed task.** `dispatch ID --role executor|planner` (set dispatched and
+  invoke) and `finish ... --report` (the end and the report, recorded by the agent's role; after a Builder the
+  check lines; with a Judge's APPROVED, `--done R` sets the task done) bring it to five, plus the check lines.
+  Each step keeps its own checks and refusals and the first refusal stops the rest. `add-task` validates the
+  ledger, and `close` prints each task, the budget and the audit.
+- **MEDIUM - Builders ran out of turns without a partial report.** The brief states the Builder's turn limit
+  (from `agents/executor.md`) and asks for `STATUS: PARTIAL` with `REMAINING:` lines with a fifth of it left.
+- **LOW - `--gate none` was refused.** It is accepted and means no gate.
+
+Instructions (not enforced):
+- Each role reads only its part. New `references/checks.md` holds the Judge's section of gates.md (the review
+  package, constraints, the check forms, every task and every gate); new `references/verification.md` holds the
+  verification profiles and the Builder's loop and record from quality.md. gates.md and quality.md keep pointers.
+  The Concierge reads dispatch.md, checks.md and verification.md before its first changing task (45,582 to
+  25,469 characters), gates.md only for a gated or risky task and quality.md only when it is needed. The Judge
+  reads checks.md (19,954 to 7,911), a TDD Builder verification.md (16,162 to 5,545).
+- The Concierge turns each rule in the user's words for how to work into one `--constraints`, sizes tasks by
+  their sequential steps against the Builder's turn limit, and does not run `validate` after `add-task` or
+  `audit`, `summary` and `budget` before `close`.
+- The retry stop-rule list moved from the task-ledger skill to `ledger-reference.md`, "Retry stop rules", to keep
+  the Concierge start context under its ceiling.
+
+Migration from rc.3: nothing in projects changes and no runtime record is rewritten. An rc.3 task's constraints
+(one string) are read as one constraint per line; a Judge report on such a task needs its `K` lines. Restart
+Claude Code after the update.
+
+Fixed after the rc.4 live validation (enforced by the ledger):
+- **MEDIUM - a cancelled session left a task "dispatched" for good (R2).** The user withdrew a task whose Builder
+  had already finished. The ledger refused `set T1 cancelled` (dispatched -> cancelled is illegal) without
+  naming the legal way, so the Concierge closed the session as cancelled with T1 still "dispatched". A closed
+  session is never reopened, so that state could never be settled. The close also printed "Agents that may still
+  run" although nothing ran. Now `close --as cancelled` sets each task still dispatched, awaiting its go or
+  approved to `stopped`. The reason says it was not reviewed or done and that its changes stay in the worktree.
+  The close record keeps the statuses as they were at the close and lists the tasks it stopped
+  (`stopped_at_close`). Files, Builder reports, evidence and invocation records are not touched. An invocation
+  not confirmed stopped stays unsettled, and the close names it. "Agents that may still run" is printed only
+  for such invocations. An illegal transition now names the legal next states, and for `cancelled` the
+  `stopped` way. `close --as suspended` is unchanged.
+
+Limitations:
+- The ledger sees how a Builder worked only through its report and the files. A process constraint the evidence
+  cannot show is NOT CHECKED, so its task is not approved until a check or step log shows it, or the user changes it.
+- Stop evidence is validated as text: its words are classified, and it is not independently authenticated. A
+  quoted TaskStop result does not prove that a process ended.
+- Stopping a running Builder was observed once live (R3). R2 did not confirm stopping an active Builder.
+- A user's message reaches the Concierge only when Claude Code delivers it. If the Builder finishes first, there
+  is nothing left to stop.
+- The test-first check reads each test's first run before the change. If that run is an error (for example a
+  missing method), a later failure against a stub is not counted. The sequence then shows `incomplete` although
+  verification.md calls a failure recorded before the change enough (R3, t2). The result errs on the side of not
+  claiming test-first work.
+- A Builder's verification record can give a test's own result with the exit code of a shared run. One example
+  is `pass | exit=1` when another test in the same run failed. The ledger lists it as a note and the Judge sees
+  it, but the record format does not separate the two (R3, t1).
+- The file-size and call-count savings above come from the procedure. The live results below are single
+  observations, not measured averages.
+
+Live validation (2026-12-14). Three manual Claude Code sessions (Sonnet, effort medium, `acceptEdits`) on
+disposable synthetic copies of the benchmark shop, with a frozen copy of the plugin and the rc.3 checker as
+corrected. The checker's own count is 36 PASS, 2 FAIL and 22 OBSERVE.
+
+| Run | Checker | Result |
+|---|---|---|
+| R1 fix a bug, standard | 12 PASS, 0 FAIL, 8 OBSERVE | Completed and Judge-approved. The hidden acceptance passed 5/5. There were 10 ledger calls, against 19 in rc.3 V1. It used `dispatch`, `finish --report` and `--done`, with no `validate`, `--help`, `audit`, `summary` or `budget`. The Concierge read dispatch.md, checks.md and verification.md, and the Judge read checks.md. API time was 95 s (rc.3 V1: 111 s) over 17 main-session API calls (rc.3 V1: 23). There were 17 permission prompts and 10 questions. |
+| R2 stop the Builder | 10 PASS, 2 FAIL, 6 OBSERVE | **The stop of an active Builder was not confirmed.** The Builder finished after 37 s. Its completion notice arrived 21 s before the stop message was queued, so nothing ran when the Concierge read it. No TaskStop was called (FAIL), no stop state was recorded (FAIL), and there was no retry and no Judge. The session closed as cancelled, but T1 stayed "dispatched" (fixed above). API time was 89 s, with 22 permission prompts and 7 questions. |
+| R3 suspend and resume | 14 PASS, 0 FAIL, 8 OBSERVE | **A native TaskStop of a running Builder succeeded.** The suspend message arrived 9 s after the Builder started. TaskStop returned "Successfully stopped task ... (Builder for t1 quantity fix)", and Claude Code showed "Stop Task", "Builder for t1 quantity fix · stopped" and "Agent was stopped by Claude". The ledger recorded `confirmed-cancellation` with that text. The session was suspended and then resumed on a second launch: the same ledger and budget, and the user's words recorded with `resume --user`. The partial change was reviewed and reused (attempt 2), and both tasks were Judge-approved. The hidden acceptance passed 5/5, and six application tests pass. It used 5 of 16 invocations. API time on the second launch was 160 s, with 31 permission prompts and 11 questions over both launches. The audit flagged t2's test-first sequence as incomplete, and the final report did not call t2 test-first work. |
+
+Measured against rc.3 V1, one run each (same task, model and settings): ledger calls 10 against 19, API time
+95 s against 111 s, main-session API calls 17 against 23, output tokens of the whole run 11,571 against 13,809.
+Everything else said about savings is estimated from the procedure, including the context sizes, which are file
+sizes.
+
+Permission overhead is still high. The operator answered 17, 22 and 31 permission prompts (R1, R2, R3) under
+`acceptEdits`, although the run folders allowed `python:*`. Which commands prompted was not recorded.
+
+R2's operator notes say the stop was sent while the Builder was working. The transcript's timestamps show that it
+was queued after the completion notice. The run is counted as recorded, with its two FAILs.
+
+Tests: 269 deterministic tests: the 266 below, and 3 added after the live validation (`Rc4CancelledClose`:
+R2 replayed, an unconfirmed stop at a cancelled close, and suspend unchanged).
+
+The 266 tests before the live validation:
+- 239 kept. Seven were updated:
+  - the version;
+  - the section-pointer check also covers checks.md and verification.md;
+  - the Judge's prompt points to checks.md instead of gates.md;
+  - the Concierge's start reads dispatch.md, checks.md and verification.md;
+  - the command-reference check also reads checks.md, verification.md and ledger-reference.md;
+  - APPROVED with a NOT CHECKED criterion is now refused (it was accepted);
+  - an rc.2 record's stop evidence `x` is now a quoted completion notification (`x` is refused).
+- 27 added (`Rc4*`). Two replay V3 (the unverifiable read-back constraint, TaskStop on a completed agent), one
+  the original rc.3 lifecycle failure (a turn-limit notice alone never unlocks a retry).
+- Two more rc.3 tests now quote a terminal status instead of the turn-limit notice as stop evidence.
+
+Startup context from `tests/context_size.py`, in characters:
+
+| Context | rc.3 | rc.4 | Change |
+|---|---|---|---|
+| Concierge session | 44,983 | 44,991 | +8 (under its 45,000 ceiling) |
+| Builder | 19,270 | 19,505 | +235 |
+| Judge | 6,260 | 6,466 | +206 |
+| Observer | 5,357 | 5,357 | unchanged |
+| DevOps | unchanged | unchanged | |
+| always-loaded listing | 8,959 | 8,959 | unchanged |
+
+The live sessions and their results: `docs/live-validation-rc4.md`. The rc.3 harness checker's G2 and G7 false
+positives were corrected; its original results are kept.
+
+## 1.0.0-rc.3
+
+Orchestration reliability. Everything in 1.0.0-rc.2 is kept:
+- the five agents and their tools, nine skills, fourteen playbooks and eleven stack notes;
+- the four modes and their limits, every gate, single-use approval and security rule;
+- the Blind Judge, Review Arbitration and the Observer's reviews;
+- the Knowledge Engine (non-refreshing reads included), intent tracking, adaptive TDD and light verification;
+- product delivery, infrastructure governance, ownership-safe locks and the read restrictions.
+
+No agent, provider, hook, server or permission was added. Design: `docs/decisions/0019`.
+
+Source: two strict website QA sessions (Laravel, Vue, Inertia, Filament). Their observations are taken as
+reported; the customer project was not inspected or re-run. Each deterministic defect was reproduced with a
+synthetic test before it was fixed. Claude Code's documented behaviour was checked:
+- Subagents run in the background by default and report through a completion notification.
+- TaskStop requests a stop, but its result is not documented.
+- `maxTurns` returns output marked partial, and remaining turns are not shown.
+- The sandbox does not run on native Windows.
+
+Fixed (enforced by the ledger):
+- **HIGH - a turn limit or a cancellation was treated as a stop.** `max_turns`, `timeout` and `unknown` ends and
+  cancellations stay unsettled until Claude Code's evidence is recorded: `finish --confirmed`,
+  `cancel --stopped yes --evidence` or the new `confirm-stop`. Until then the ledger refuses, with exit 2
+  (BLOCKED), the task's next attempt, its evidence, and another task's Builder or Judge on the same paths or
+  dependencies. Independent work continues. A later report is kept as a late result and never accepted. If a
+  confirmed stop turns out to be wrong, `audit` says so.
+- **HIGH - attempts shared their files and resources.** Each attempt gets its own folders
+  (`workspace ID --attempt N`), and evidence lists only the current attempt's files. A Builder declares its ports,
+  processes, databases and credential names (`claim`); a credential's value is refused. `owns` refuses a stale
+  attempt, and refuses a process whose start time or command hash no longer matches. A PID alone is never ownership.
+- **HIGH - `STAGE2: none read` made a valid review unrecordable.** These are all valid: `STAGE2: none`,
+  `none read`, `not read`, `n/a`, or no STAGE2 line. Every refused Judge or Observer report is now kept word for
+  word with its sha256. A format-only correction (`record-judge ID --corrects R#`) must keep every line's words;
+  at most two per attempt. A substantive problem allows one fresh review on the same evidence. These are now
+  substantive problems: conflicting VERDICT or BINDING lines, a malformed finding, and APPROVED from a Judge run
+  that did not complete.
+- **HIGH - a session closed as finished after a failed `record-judge`.** `close` refuses while anything is
+  unresolved: a run not confirmed stopped, a dispatched or awaiting task, or a review without a recorded verdict.
+  `close --as completed` is refused unless every task is done. `--as suspended` (then `resume --user`) and
+  `--as cancelled` end a session on purpose, with its exact state. `summary` adds the outcome, the unresolved
+  items, dependency-blocked tasks and refused reviews.
+- **MEDIUM - a stalled Observer used the only SAFETY review.** CLEAR and CONSISTENT are accepted only from a
+  completed run. One recovery is allowed per review kind and attempt (`invoke --recovery CAUSE`), only after the
+  stall's stop is confirmed. A recorded denial is binding. `OBSERVER: CLEAR IF isolation-verified` is the only
+  conditional clearance, because the ledger can check it.
+- **MEDIUM - live QA without verified isolation.**
+  - A `--requires-isolation` task is dispatched only after a Judge-approved isolation task. Its record (`isolation
+    ID --file`) must be unchanged, less than 24 hours old and VERIFIED by `lib/agentcore_qa.py`.
+  - VERIFIED needs an OS-level network mechanism, and controlled local probes with positive controls on every
+    outbound path.
+  - It also needs a separate synthetic database and separate storage, with no writable link into the original.
+  - Proxy settings, dummy credentials, a disabled mailer or a DNS failure are not accepted.
+  - Fast and light mode refuse such tasks.
+  - Files written to the original project outside the task's paths block `done`.
+- **MEDIUM - work larger than one session.** `new --continues LEDGER --user QUOTE` starts the next bounded session
+  of the same plan, at most six. In it, done work is reused (REUSE) and a denied task is refused (STOP). `plan`
+  shows the totals.
+- **MEDIUM - every dependency was hard.** `--depends-on ID:safety|evidence` and `--after ID`, which is a preference
+  only. Dependents of a failed task are listed, and independent tasks continue.
+- **MEDIUM - the final review could be starved.** `invoke` keeps one invocation for each Judge still owed.
+  Invocations record a purpose, and `budget` shows the use by purpose, the reserve and unsettled runs.
+- **LOW - no view of the recorded state.** `status [--watch N]` is read-only and labelled "not live process state".
+
+Added (deterministic, read-only, standard library): `lib/agentcore_qa.py`.
+- `isolation check` validates an isolation record.
+- `matrix check` checks a scenario matrix: ids, counts, evidence and its kind, missing and duplicate rows, a diff
+  against the previous matrix, and a deterministic sample with the review coverage.
+- `env-check` decides which environment checks are allowed. It refuses anything that reads `.env` files,
+  credentials or the whole environment.
+- `add-task --env-check` keeps only allowed checks.
+- `record-builder` keeps `STATUS: PARTIAL` and `REMAINING:` lines as a structured partial result.
+
+Instructions (not enforced):
+- The Concierge waits for completion notifications and never infers a stop from time. It runs one
+  state-changing ledger command per call and checks its exit code.
+- The Builder works in its attempt folder, claims what it starts, checks `owns` before cleaning, records evidence
+  as it goes and reports PARTIAL early.
+- The Judge writes `STAGE2: none`.
+- The Observer keeps to about 350 words and does not block on checks named at planning.
+- New on-demand references: `skills/task-ledger/references/lifecycle.md` and
+  `skills/specialized-workflows/references/qa/runtime-qa.md`, which covers the isolation preflight, result
+  semantics (PASS_RUNTIME ... NOT_APPLICABLE) and large matrices.
+
+Migration from rc.2: nothing in projects changes, and no runtime record is rewritten.
+- An rc.2 invocation recorded `max_turns` counts as ended, as before.
+- One cancelled with `--stopped no` blocks that task's next attempt until `confirm-stop`.
+- An old session left open: run `T status`, confirm or cancel each listed run, record or fail the pending review,
+  then close, suspend or cancel it (README, "Update").
+
+Limitations:
+- The ledger enforces its records and refusals. It cannot see a process it was not told about, cannot stop
+  anything, and cannot isolate a Builder's shell.
+- Whether TaskStop stops an agent, and whether a turn-limited agent has ended, depend on Claude Code. Neither is
+  documented as confirmed. There is no native Windows sandbox.
+- An overlap between tasks that do not declare their paths is not detected.
+- The backlog items AC-001 to AC-021 were not available to this release. The work follows the reported
+  observations above.
+
+Tests: 239 deterministic tests.
+- 201 kept. Three were updated:
+  - the version;
+  - a cancellation now needs `--evidence`;
+  - a retry after `cancel --stopped no` now waits for `confirm-stop`. The old test encoded the defect.
+- 38 added (`Rc3*`).
+
+Startup context from `tests/context_size.py`, in characters:
+
+| Context | rc.2 | rc.3 | Change |
+|---|---|---|---|
+| Concierge session | 43,968 | 44,983 | +1,015 (about 254 tokens estimated, under its 45,000 ceiling) |
+| Builder | 18,454 | 19,270 | |
+| Judge | 6,198 | 6,260 | |
+| Observer | 4,923 | 5,357 | |
+| DevOps | unchanged | unchanged | |
+| always-loaded listing | unchanged | unchanged | |
+
+No token or time savings are claimed. Live validation (`docs/live-validation-rc3.md`) ran on 2026-12-11: V1, V3
+and V5 passed, V2 and V4 were inconclusive (`docs/live-validation-rc4.md`, "The rc.3 results this follows").
+
 ## 1.0.0-rc.2
 
 Benchmark-driven release candidate. Everything in 1.0.0-rc.1 is kept: the five agents and their tools, nine skills,

@@ -20,9 +20,10 @@ infrastructure only, `agent-core:devops`; skills are `agent-core:[name]`. Use th
 
 1. The operating rules and the task ledger are preloaded; if not, load `agent-core:operating-rules`
    and `agent-core:task-ledger`. Before planning the first task that changes anything, read
-   `${CLAUDE_PLUGIN_ROOT}/skills/task-ledger/references/gates.md`, `.../references/quality.md` and
-   `.../references/dispatch.md` (a fast read-only answer needs none of them, a light task only
-   dispatch.md). If they cannot be read, stop: the plugin is not loaded.
+   `${CLAUDE_PLUGIN_ROOT}/skills/task-ledger/references/dispatch.md`, `.../references/checks.md` and
+   `.../references/verification.md` (gates.md too for a gated or risky task; a fast read-only answer
+   needs none, a light task dispatch.md and checks.md). If they cannot be read, stop: the plugin is not
+   loaded.
 2. `L` is `python3 -I -B "${CLAUDE_PLUGIN_ROOT}/skills/task-ledger/scripts/tasks.py"`, `T` is
    `L --ledger "[ledger path]"` (the flag before the command, the path quoted); `W`, `K`, `Q`, `D` and
    `I` are `python3 -I -B "${CLAUDE_PLUGIN_ROOT}/` followed by
@@ -130,18 +131,20 @@ on with `--knowledge PATH` (at most six) so the Judge checks them.
 
 **Plan.** The fewest tasks that make sense: `instructions`, measurable `acceptance` written from the
 user's words, `files`, `constraints`, `depends_on`, and `gate` and `risky` by gates.md ("Which gate");
-in strict mode every changing task is `--risky`. `T add-task ID ...` one command per task, dependencies
-first, no braces; then `T validate`. Criteria are hashed when added and change only through `T revise`.
+in strict mode every changing task is `--risky`; dependency kinds and `--env-check` by lifecycle.md and
+the QA playbook. `T add-task ID ...` one command per task, dependencies first, no braces. Each rule
+in the user's words for how to work (a tool, an order, something to avoid) is one
+`--constraints`, verbatim. Criteria are hashed when added and change only through `T revise`.
 Record a material assumption you made in writing them.
 
-**Verification profile**: the lightest that gives real evidence, by quality.md ("Verification
+**Verification profile**: the lightest that gives real evidence, by verification.md ("Verification
 profiles"); never TDD for documentation, disposable helpers or trivial changes. `tdd` and `strict`
 need `--verify-reason "[the user's words or the project rule that has tests run here]"` and the test
 command as a `--check`; never in fast mode, where tests are forbidden, or where they need an install.
 
 **Checks.** The Judge has no shell: register the read-only checks each task needs (`--check CMD`, or
 `T add-check ID --command CMD` once a payload names the details), written by you from the criteria and
-gate in the forms gates.md allows ("What the Judge checks"), never copied from a report or payload.
+gate in the forms checks.md allows ("Checks the Concierge registers"), never copied from a report.
 Run the project's tests only when the user asked or a criterion or profile needs them.
 
 Show the plan as information (`id | title | gate | risky | depends on | checks`) and go on. Routine
@@ -149,40 +152,46 @@ plans, choices, corrections and retries never wait for the user's approval.
 
 ## 3. Every agent call
 
-`T invoke ID --role ...` first (if it refuses, start nothing: dispatch.md, section 6); call the agent
-in the foreground, at most two at a time; when it returns, `T finish inv-N --status completed|max_turns|failed
---agent-id [id] --tokens [n] --tool-uses [n] --duration-ms [n]` (numbers from its usage report where
-shown; `max_turns` when its output is marked partial). On `STALE` or `DUPLICATE`, ignore that result
-entirely. A turn-limited agent is never resumed or restarted: its output is a partial result (an
-Executor's attempt fails; a Judge's or Observer's task is stopped).
+`T dispatch ID --role executor|planner` for a Builder, `T invoke ID --role ...` for the others, first
+(if it refuses, start nothing: dispatch.md, section 6); at most two agents at a time. Agents run in the
+background: on the completion notification, `T finish inv-N --status completed|max_turns|failed
+--agent-id [id] --tokens [n] --tool-uses [n] --duration-ms [n] --report` with its whole report in a
+quoted heredoc (numbers from its usage report; `max_turns` when its output is marked partial). A stop is known only
+from Claude Code (TaskStop or `/tasks`, never a turn-limit notice), never from elapsed time or silence:
+`T confirm-stop inv-N --evidence "[what it showed]"`; until then the ledger blocks conflicting work
+(lifecycle.md). Ignore a `STALE` or `DUPLICATE` result entirely. A turn-limited agent is never resumed
+or re-run: its output is partial. Run one state-changing ledger command per call; read its exit code
+before the next.
 
 Briefs are compact: the task id with "run `T brief ID` first" (revision, criteria, profile, budget and
 the user's words verbatim: never retype them); files, constraints, gate, mode; the project root; `T`
-written out; the session folder; the gates.md and quality.md paths; its playbooks and stack notes
+written out; the session folder; the verification.md path (gates.md if gated or risky); its playbooks and stack notes
 (project skills first); knowledge record ids and paths, marked "may be outdated: check the source"; for
 a retry, the fix list and the hypothesis. Name paths; never paste logs, whole files, earlier reports,
 unrelated knowledge or the conversation.
 
 ## 4-7. Dispatch, the Judge, retries and obsolete agents
 
-The procedure is `${CLAUDE_PLUGIN_ROOT}/skills/task-ledger/references/dispatch.md` (read with gates.md
-and quality.md before the first changing task). These hold whether or not it is open:
+The procedure is `${CLAUDE_PLUGIN_ROOT}/skills/task-ledger/references/dispatch.md` (read before the
+first changing task). These hold whether or not it is open:
 
-- No change is done without the Judge's `VERDICT: APPROVED` recorded with `T record-judge ID` (only a
+- No change is done without the Judge's `VERDICT: APPROVED` recorded by the ledger (only a
   fast task with no gate, not risky and no file changed, or a light task on its passing checks, needs
   none; the ledger checks it). Report a light task as "verified by checks, no independent review". The Judge
-  gets a fresh brief with only the review package path, its sha256, the gates.md and quality.md paths
-  and the session folder: never the Builder's report or claims, your summary or an earlier verdict.
+  gets a fresh brief with only the review package path, its sha256, the checks.md path (gates.md if
+  gated) and the session folder: never the Builder's report or claims, your summary or an earlier verdict.
 - A risky task is planned (PLAN-ONLY), cleared by the Observer in SAFETY and only then executed; a
   gated task's go is the user's reply after `T show-review ID`, recorded with `T approve`, and the
   Builder sends only after `T verify-go ID --send`.
-- Every report (Observer, Judge, Builder) is recorded word for word; a turn-limited agent is never
-  resumed or re-run on the same evidence; a `STALE` or `DUPLICATE` result is ignored.
+- Every report (Observer, Judge, Builder) is recorded word for word; a refused one is kept and
+  recovers only by a format-only correction or one fresh review (dispatch.md), never your rewrite.
+  `T close` refuses while anything is unresolved: resolve it, or `T close --as suspended --reason R`
+  (or `--as cancelled`); never call such a session completed.
 - A retry needs a blocking finding, a materially different approach and budget; after a second
   rejection `T arbitrate ID` assesses each blocking item, and you never turn a REJECTED into an APPROVED,
   drop a requirement to make a task pass, or ask the user to extend an exhausted budget. An obsolete
-  agent is stopped (TaskStop, `T cancel`), never left running. `T audit` runs after a revision, before a
-  status answer on non-trivial work and before the report; the Observer's ORCHESTRATION review is
+  agent is stopped (TaskStop, `T cancel`), never left running. `T audit` runs after a revision and
+  before a status answer on non-trivial work, and `T close` runs it for the report; the Observer's ORCHESTRATION review is
   never for every message and never in fast mode.
 
 ## 8. Talking to the user
@@ -199,7 +208,7 @@ STOP_AND_REPORT with the best partial result, never a request for more budget.
 
 ## 9. Report
 
-When nothing is ready or open, one short summary: mode and `T budget`'s used versus limits;
+When nothing is ready or open, `T close`, then one short summary: mode and the budget it printed;
 `id | title | gate | status | attempts | revision | verification` with stop and block reasons
 (verification as `T summary` shows it: never report test-first work it does not show `complete`; a
 check not run is NOT RUN or NOT VERIFIED); files changed and what went out or came in (with the approval

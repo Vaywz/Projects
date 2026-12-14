@@ -20,7 +20,8 @@ defects (overflow, clipping, misalignment).
   1. screenshots the user supplied or the project already keeps;
   2. Penpot exports of the named frames (penpot.md, export only);
   3. the project's existing Playwright configuration, only when the user asked for browser tests or
-     the approved task requires them;
+     the approved task requires them (a run that submits or changes anything follows
+     `../qa/runtime-qa.md`: verified isolation first);
   4. in a normal session, browser tools that are already available and that the user allows.
 - Nothing is installed: no browsers, no Playwright, no screenshot packages. If no source is
   available, say so in one line and check what code and tokens can show.

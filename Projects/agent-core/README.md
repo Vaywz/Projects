@@ -1,6 +1,6 @@
 # AgentCore
 
-AgentCore (`agent-core`, version 1.0.0-rc.2) is HITEXIS's Claude Code plugin for any project: a review
+AgentCore (`agent-core`, version 1.0.0-rc.4) is HITEXIS's Claude Code plugin for any project: a review
 before anything leaves the machine, vetting before anything comes in, one process for changing skills
 and instructions (with controlled project learning), instructions instead of hooks, pull requests only
 for Claude configuration repositories, the opt-in Concierge pipeline, in which every task is planned
@@ -30,7 +30,40 @@ standard otherwise), plain ledger commands that permission rules can match, and 
 original request (CHANGELOG, `docs/decisions/0018`). In one live FIX session, light mode took 18 API
 calls and 82 s, against 25 calls and 203 s for rc.1's standard run. That is a single run with different
 cache conditions and launch options, not a stable measurement. Light mode verifies with deterministic
-checks only, without independent Judge review (CHANGELOG, "Live follow-up").
+checks only, without independent Judge review (CHANGELOG, "Live follow-up"). 1.0.0-rc.3 makes
+orchestration reliable after two strict website QA sessions:
+- An agent's end counts as a stop only when Claude Code showed it. Until then, conflicting work waits.
+- Each attempt has its own folders and declared resources.
+- A refused Judge report is kept, and it recovers through a format-only correction or one fresh review.
+- A session cannot be closed as complete while something is unresolved. It can be suspended or cancelled
+  on purpose.
+- An Observer gets one bounded recovery.
+- Large work continues as a plan of bounded sessions, only when the user asks.
+- Live QA waits for verified isolation.
+- `T status` shows the recorded state.
+
+The ledger enforces these on its records. Whether an agent or a network is really stopped or isolated
+depends on Claude Code and the operating system (CHANGELOG, `docs/decisions/0019`). Its live validation
+passed V1, V3 and V5; the stop and suspend checks were not exercised and are repeated for rc.4.
+
+1.0.0-rc.4 acts on that validation (CHANGELOG, `docs/decisions/0020`):
+- The user's rules for how to work are numbered constraints. The Builder reports each one, a reported
+  deviation fails the attempt, and the Judge checks each one.
+- Every criterion and constraint is mandatory: a task is approved and done only when each one is
+  verified (PASS). An unverified one leaves the work in place, honestly blocked or stopped.
+- Stop evidence is classified: a turn limit or a bare "not running" is never a confirmed cancellation.
+- Steps that always follow each other are one ledger call, so a reviewed task takes five calls instead of ten.
+- Each agent reads only its part of the references: the Judge `checks.md`, the Builder `verification.md`.
+- The Builder's brief states its turn limit.
+
+- A cancelled session sets a task still in flight to stopped, keeping its files, reports and evidence.
+
+Live validation of rc.4 (`docs/live-validation-rc4.md`, three manual sessions, one run each): a
+standard fix completed with 10 ledger calls instead of 19, and 95 s of API time instead of 111 s. A
+native TaskStop stopped a running Builder, and a suspended session resumed on a second launch with the
+same ledger and budget. The stop test (R2) did not confirm stopping an active Builder, because the
+Builder had already finished. Stop evidence is validated as text, not independently authenticated.
+Permission prompts are still frequent (17 to 31 a run).
 
 AgentCore was previously distributed as `hitexis-hive-mind` from the marketplace `hitexis`. To move
 an existing installation, see [Upgrading from hitexis-hive-mind](#upgrading-from-hitexis-hive-mind).
@@ -47,7 +80,7 @@ What changed: [CHANGELOG.md](CHANGELOG.md).
 ## Layout
 
 ```
-.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 1.0.0-rc.2)
+.claude-plugin/plugin.json          plugin manifest (name: agent-core, version 1.0.0-rc.4)
 .claude-plugin/marketplace.json     marketplace "agent-core", listing this folder as its plugin
 .gitattributes                      LF line endings in the repository, for every OS
 agents/                             concierge, devops, executor, judge, observer
@@ -56,6 +89,7 @@ lib/agentcore_knowledge.py          the project knowledge index and graph: boots
 lib/agentcore_quality.py            rejection analytics and instruction distillation for the current project (read-only)
 lib/agentcore_delivery.py           product-delivery records: profiles, stages, approvals, use cases, evidence, demo freeze
 lib/agentcore_infra.py              infrastructure registry, typed operations, Sentinel, approvals, journal, drift, crypto inventory
+lib/agentcore_qa.py                 runtime QA checks: isolation records, scenario matrices, environment-check forms (read-only)
 skills/operating-rules/             the standing rules (a plugin cannot ship a CLAUDE.md)
 skills/reviewing-outbound-content/  outbound review and go/no-go (references, scripts/evidence.py)
 skills/humanizing-outbound-writing/ last edit on text other people read (references)
@@ -63,11 +97,13 @@ skills/pushing-configuration/       pushes of Claude configuration repositories 
 skills/vetting-inbound-skills/      quarantine and vetting of outside content (references, scripts/quarantine.py, scan.py)
 skills/managing-skills/             every change to skills, agents, hooks and CLAUDE.md; project knowledge (references, scripts/inventory.py)
 skills/deciding-on-hooks/           hook requests: instructions first; a hook asks, never blocks
-skills/task-ledger/                 the Concierge's ledger, budgets, gates, intent and review quality (references/gates.md, quality.md,
-                                    dispatch.md, ledger-reference.md, scripts/tasks.py)
+skills/task-ledger/                 the Concierge's ledger, budgets, gates, intent and review quality (references/gates.md, checks.md,
+                                    quality.md, verification.md, dispatch.md, lifecycle.md, ledger-reference.md,
+                                    scripts/tasks.py)
 skills/specialized-workflows/       router, playbooks (references/workflows/), stack notes (references/stacks/),
                                     product-delivery stage references (references/delivery/), infrastructure
-                                    governance and playbooks (references/infrastructure/), scripts/workflows.py
+                                    governance and playbooks (references/infrastructure/), runtime QA
+                                    (references/qa/runtime-qa.md), scripts/workflows.py
 docs/decisions/                     architecture decision records
 docs/penpot-setup.md                optional Penpot MCP setup and authentication (the user's own)
 docs/optional-integrations.md       designs for optional extensions (OpenAI Observer, Codex, security readiness); Penpot pointer
@@ -76,6 +112,8 @@ tests/benchmark_deterministic.py    timings of the plugin's scripts on a synthet
 tests/context_size.py               characters (and estimated tokens) of what the plugin puts into context
 tests/session_usage.py              token usage, tool calls and timing of one session from its transcript (live A/B)
 docs/benchmark-protocol.md          how to compare plain Claude Code and AgentCore versions
+docs/live-validation-rc3.md         the manual live checks of 1.0.0-rc.3 (disposable synthetic project)
+docs/live-validation-rc4.md         the manual live checks of 1.0.0-rc.4 and their results
 CONTRIBUTING.md                     maintenance, release and how projects propose core changes
 ```
 
@@ -234,7 +272,7 @@ Security limits ([decision 0008](docs/decisions/0008-penpot-tool-access-and-role
 How the pipeline keeps to what you asked for and stops arguing with itself
 ([decisions 0012](docs/decisions/0012-user-intent-and-requirement-revisions.md) and
 [0013](docs/decisions/0013-adaptive-verification-and-review-arbitration.md); the protocol:
-`skills/task-ledger/references/quality.md`).
+`skills/task-ledger/references/quality.md` and `verification.md`).
 
 - **Your words are kept verbatim.** The first request is in `session.json`; later clarifications,
   corrections, changes and decisions go to the session's `intent.jsonl`, apart from the Concierge's
@@ -600,6 +638,24 @@ claude plugin update agent-core@agent-core
 Then restart Claude Code (running sessions keep the old version). For a local-copy marketplace,
 replace the folder's contents with the new version first. Runtime state in the AgentCore runtime
 directory and every project's own `CLAUDE.md` and `.claude/` are kept across updates.
+
+From 1.0.0-rc.3 to 1.0.0-rc.4: nothing in your projects changes and no runtime record is rewritten.
+Restart Claude Code after the update. An open rc.3 task's constraints are read one per line, and a Judge
+report on such a task needs a `K#:` line for each. An approval recorded before the update with a NOT CHECKED line
+does not complete its task: a fresh review, or an honest blocked or stopped result.
+
+From 1.0.0-rc.2 to 1.0.0-rc.3: nothing in your projects changes and no runtime record is rewritten.
+Restart Claude Code after the update. Open rc.2 sessions continue:
+- an invocation recorded `max_turns` counts as ended, as before;
+- one cancelled with `--stopped no` now blocks that task's next attempt until `T confirm-stop inv-N
+  --evidence "[what /tasks shows]"`.
+
+To finish an old session left open, run `T status`. Then, for each item:
+1. confirm or cancel each invocation it lists;
+2. record or fail a pending review;
+3. `T close --reason R`, or `T close --as suspended|cancelled --reason R`.
+
+The procedure is in `skills/task-ledger/references/lifecycle.md`, "Closing a session".
 
 From 1.0.0-rc.1 to 1.0.0-rc.2: nothing to migrate and nothing is created in your projects; ledgers and
 the runtime directory are unchanged (evidence written from now on also stores each check's exit code
